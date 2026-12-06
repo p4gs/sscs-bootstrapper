@@ -2505,8 +2505,7 @@ fn homebrew_sha_pins(ctx: &Ctx, manifest: &str) -> (Outcome, Vec<String>) {
             ],
         );
     }
-    let path = ctx.root.join(manifest);
-    let Ok(text) = std::fs::read_to_string(&path) else {
+    let Ok(Some(text)) = crate::repo_file::read_text(&ctx.root, Path::new(manifest)) else {
         return (
             Outcome::Degraded,
             vec![format!("Homebrew: could not read {manifest}")],
@@ -2603,8 +2602,7 @@ pub fn verify_dist_manifests(ctx: &Ctx, _cfg: &Config) -> VerifyResult {
             ));
             continue;
         }
-        let path = ctx.root.join(&d.manifest);
-        let Ok(text) = std::fs::read_to_string(&path) else {
+        let Ok(Some(text)) = crate::repo_file::read_text(&ctx.root, Path::new(&d.manifest)) else {
             outcome = outcome.weakest(Outcome::Degraded);
             messages.push(format!("could not read {}", d.manifest));
             continue;
@@ -2690,8 +2688,9 @@ fn check_manifest_checksums(
                 Path::new("tools/chocolateyinstall.ps1").to_path_buf(),
             ];
             let found = candidates.iter().find_map(|rel| {
-                std::fs::read_to_string(root.join(rel))
+                crate::repo_file::read_text(root, rel)
                     .ok()
+                    .flatten()
                     .map(|t| (rel.to_string_lossy().replace('\\', "/"), t))
             });
             match found {
@@ -4173,6 +4172,28 @@ mod tests {
         let ctx = Ctx::discover(root).unwrap();
         let r = verify_publish_provenance(&ctx, ctx.require_config().unwrap());
         assert_eq!(r.outcome, Outcome::Pass, "{:?}", r.messages);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_formula_policy_file_must_be_a_regular_file_at_its_declared_path() {
+        let dir = repo();
+        let root = dir.path();
+        write(
+            root,
+            "Formula/regular.rb",
+            "url \"https://example.invalid/file.tar.gz\"\nsha256 \"abc\"\n",
+        );
+        std::os::unix::fs::symlink("regular.rb", root.join("Formula/alias.rb")).unwrap();
+        let ctx = bootstrapped(root);
+        assert_eq!(
+            homebrew_sha_pins(&ctx, "Formula/regular.rb").0,
+            Outcome::Pass
+        );
+        assert_eq!(
+            homebrew_sha_pins(&ctx, "Formula/alias.rb").0,
+            Outcome::Degraded
+        );
     }
 
     // ─────────────────────────── dist-manifests ─────────────────────────────

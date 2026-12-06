@@ -90,6 +90,9 @@ URLs leak into access logs, proxy logs, and browser history). It travels in an
 `X-Api-Key` header, and nowhere else. The HTTP contract — `PUT /api/v1/bom`, header
 auth, base64 BOM, `autoCreate` — is verified in the test suite against a stub server,
 so the request shape cannot drift without a test failing.
+Configure the final API base URL directly. The authenticated probe and upload
+do not follow HTTP redirects. Export the key only for repositories whose
+Dependency-Track configuration you trust.
 
 Dependency-Track is off by default because it is a service you have to run.
 `sscsb init` ships a Docker Compose file to make that a five-minute job.

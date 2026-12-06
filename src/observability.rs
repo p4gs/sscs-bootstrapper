@@ -12,6 +12,24 @@ use std::path::Path;
 
 // ─────────────────────────── Dependency-Track ───────────────────────────────
 
+/// Authenticated Dependency-Track requests go only to the configured API.
+fn dtrack_agent(timeout_secs: u64) -> ureq::Agent {
+    ureq::builder()
+        .timeout(std::time::Duration::from_secs(timeout_secs))
+        .redirects(0)
+        .build()
+}
+
+fn dtrack_success(status: u16) -> Result<()> {
+    if (200..300).contains(&status) {
+        return Ok(());
+    }
+    if (300..400).contains(&status) {
+        anyhow::bail!("Dependency-Track redirected (HTTP {status}); configure the final API URL");
+    }
+    anyhow::bail!("Dependency-Track returned unexpected HTTP {status}")
+}
+
 /// Upload a CycloneDX BOM to Dependency-Track (`PUT /api/v1/bom`, X-Api-Key
 /// auth, base64 BOM body, autoCreate by project name). The API key comes ONLY
 /// from `DTRACK_API_KEY` in the environment — never from config files.
@@ -42,14 +60,13 @@ pub fn dtrack_upload(ctx: &Ctx, cfg: &Config, bom_path: &Path) -> Result<String>
         "bom": base64::engine::general_purpose::STANDARD.encode(&bom),
     });
     let endpoint = format!("{}/api/v1/bom", url.trim_end_matches('/'));
-    let resp = ureq::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
+    let resp = dtrack_agent(30)
         .put(&endpoint)
         .set("X-Api-Key", &api_key)
         .set("Content-Type", "application/json")
         .send_string(&payload.to_string())
         .map_err(|e| anyhow::anyhow!("Dependency-Track upload failed: {e}"))?;
+    dtrack_success(resp.status())?;
     let body: serde_json::Value = resp.into_json().unwrap_or_default();
     let token = body
         .get("token")
@@ -75,11 +92,10 @@ pub fn dtrack_upload(ctx: &Ctx, cfg: &Config, bom_path: &Path) -> Result<String>
 /// at 5s so `sscsb verify` cannot hang on a black-holed host.
 fn dtrack_probe(url: &str, api_key: &str) -> Result<String, String> {
     let endpoint = format!("{}/api/version", url.trim_end_matches('/'));
-    let agent = ureq::builder()
-        .timeout(std::time::Duration::from_secs(5))
-        .build();
+    let agent = dtrack_agent(5);
     match agent.get(&endpoint).set("X-Api-Key", api_key).call() {
         Ok(resp) => {
+            dtrack_success(resp.status()).map_err(|err| err.to_string())?;
             let body: serde_json::Value = resp.into_json().unwrap_or_default();
             let version = body
                 .get("version")
@@ -496,6 +512,18 @@ mod tests {
             (headers, String::from_utf8(body).unwrap())
         });
         StubDtrack { url, handle }
+    }
+
+    #[test]
+    fn dtrack_requires_a_final_success_status() {
+        for status in [200, 202, 204] {
+            assert!(dtrack_success(status).is_ok());
+        }
+        for status in [301, 302, 303, 307, 308] {
+            let err = dtrack_success(status).unwrap_err();
+            assert!(err.to_string().contains("configure the final API URL"));
+        }
+        assert!(dtrack_success(403).is_err());
     }
 
     #[test]
