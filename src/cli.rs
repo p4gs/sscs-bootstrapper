@@ -6,6 +6,7 @@ use crate::config;
 use crate::context::Ctx;
 use crate::controls::{self, Outcome};
 use crate::exec;
+use crate::tool_bootstrap::{self, Mode};
 use crate::{
     compliance, deps, distribution, hooks, init, local_scan, machine, observability, provenance,
     sast, sbom, scan, signers, tools,
@@ -24,6 +25,9 @@ use std::process::ExitCode;
     long_about = None
 )]
 struct Cli {
+    /// Do not install missing tools or update existing tools to reviewed pins
+    #[arg(long, global = true)]
+    no_auto_tools: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -177,7 +181,23 @@ enum Command {
         action: DistAction,
     },
     /// Show the pinned external-tool registry and detection status
-    Tools,
+    Tools {
+        #[command(subcommand)]
+        action: Option<ToolsAction>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ToolsAction {
+    /// Reconcile all supported tools to their reviewed pins, or the named subset
+    #[command(alias = "install")]
+    Sync { tools: Vec<String> },
+    /// Generate reviewable upstream pin candidates without editing current pins
+    ProposePins {
+        /// Only propose a pin bump for this registered tool
+        #[arg(long)]
+        tool: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -438,8 +458,9 @@ enum OrasAction {
 pub fn run() -> Result<ExitCode> {
     let cli = Cli::parse();
     let cwd = std::env::current_dir()?;
+    let no_tools = cli.no_auto_tools;
     match cli.command {
-        Command::Init => cmd_init(&cwd),
+        Command::Init => cmd_init(&cwd, no_tools),
         Command::Status { format } => cmd_status(&cwd, &format),
         Command::Enable { control } => cmd_toggle(&cwd, &control, true),
         Command::Disable { control } => cmd_toggle(&cwd, &control, false),
@@ -447,15 +468,15 @@ pub fn run() -> Result<ExitCode> {
             controls,
             strict,
             format,
-        } => cmd_verify(&cwd, &controls, strict, &format),
+        } => cmd_verify(&cwd, &controls, strict, &format, no_tools),
         Command::Report { format } => cmd_report(&cwd, &format),
         Command::Harden {
             control,
             apply,
             require_reviews,
         } => cmd_harden(&cwd, control.as_deref(), apply, require_reviews),
-        Command::Hook { event } => cmd_hook(&cwd, event),
-        Command::Sbom { format } => cmd_sbom(&cwd, format.as_deref()),
+        Command::Hook { event } => cmd_hook(&cwd, event, no_tools),
+        Command::Sbom { format } => cmd_sbom(&cwd, format.as_deref(), no_tools),
         Command::Scan {
             vex,
             grype,
@@ -476,30 +497,52 @@ pub fn run() -> Result<ExitCode> {
                          have nothing to act on. Run them as their own `sscsb scan`."
                     );
                 }
-                cmd_scan_local(&cwd, submit, dry_run, strict)
+                cmd_scan_local(&cwd, submit, dry_run, strict, no_tools)
             } else if submit || dry_run || strict {
                 anyhow::bail!(
                     "`--submit`, `--dry-run` and `--strict` only apply to `sscsb scan --local`, \
                      which produces the signed record a submission points at"
                 );
             } else {
-                cmd_scan(&cwd, vex.as_deref(), grype)
+                cmd_scan(&cwd, vex.as_deref(), grype, no_tools)
             }
         }
-        Command::Sast { expanded } => cmd_sast(&cwd, expanded),
+        Command::Sast { expanded } => cmd_sast(&cwd, expanded, no_tools),
         Command::Deps { action } => cmd_deps(&cwd, action),
         Command::Receipt { action } => cmd_receipt(&cwd, action),
-        Command::Provenance { action } => cmd_provenance(&cwd, action),
+        Command::Provenance { action } => cmd_provenance(&cwd, action, no_tools),
         Command::Dtrack { action } => cmd_dtrack(&cwd, action),
-        Command::Guac { action } => cmd_guac(&cwd, action),
+        Command::Guac { action } => cmd_guac(&cwd, action, no_tools),
         Command::Vex { action } => cmd_vex(&cwd, action),
-        Command::Oras { action } => cmd_oras(&cwd, action),
+        Command::Oras { action } => cmd_oras(&cwd, action, no_tools),
         Command::Signers { action } => cmd_signers(&cwd, action),
         Command::AgentKey { action } => cmd_agent_key(action),
         Command::Signing { action } => cmd_signing(&cwd, action),
         Command::Skill { action } => cmd_skill(&cwd, action),
         Command::Dist { action } => cmd_dist(&cwd, action),
-        Command::Tools => cmd_tools(),
+        Command::Tools { action: None } => cmd_tools(&cwd),
+        Command::Tools {
+            action: Some(ToolsAction::Sync { tools: names }),
+        } => {
+            let ctx = Ctx::discover(&cwd)?;
+            let ids: Vec<_> = if names.is_empty() {
+                tools::TOOLS.iter().map(|tool| tool.id).collect()
+            } else {
+                names.iter().map(String::as_str).collect()
+            };
+            let prepared = tool_bootstrap::prepare(&ctx, no_tools, ids, Mode::Reconcile)?;
+            if prepared.failed.is_empty() && prepared.unavailable.is_empty() {
+                ok()
+            } else {
+                fail(2)
+            }
+        }
+        Command::Tools {
+            action: Some(ToolsAction::ProposePins { tool }),
+        } => {
+            crate::tool_pin_proposal::propose(tool.as_deref())?;
+            ok()
+        }
     }
 }
 
@@ -542,16 +585,78 @@ fn fail(code: u8) -> Result<ExitCode> {
     Ok(ExitCode::from(code))
 }
 
-fn cmd_init(cwd: &std::path::Path) -> Result<ExitCode> {
+fn prepare_command_tools<'a>(
+    ctx: &Ctx,
+    no_tools: bool,
+    ids: impl IntoIterator<Item = &'a str>,
+) -> Result<()> {
+    let setup = tool_bootstrap::prepare(ctx, no_tools, ids, Mode::Reconcile)?;
+    if !setup.failed.is_empty() {
+        anyhow::bail!(
+            "verified installation failed for {}; no unverified download was used",
+            setup.failed.join(", ")
+        );
+    }
+    Ok(())
+}
+
+fn prepare_verification_tools(
+    ctx: &Ctx,
+    cfg: &config::Config,
+    named: &[&str],
+    no_tools: bool,
+) -> Result<()> {
+    let engine = sast::engine(cfg);
+    let mut ids = Vec::new();
+    for control in controls::CONTROLS {
+        if !cfg.control_enabled_or_default(control.id)
+            || (!named.is_empty() && !named.contains(&control.id))
+        {
+            continue;
+        }
+        match control.id {
+            "sast" if matches!(engine.as_str(), "opengrep" | "semgrep") => {
+                ids.push(engine.as_str())
+            }
+            "sast" => {}
+            "secrets" => ids.extend(
+                control
+                    .tools
+                    .iter()
+                    .copied()
+                    .filter(|id| cfg.control_opt_bool("secrets", id).unwrap_or(true)),
+            ),
+            _ => ids.extend(control.tools.iter().copied()),
+        }
+    }
+    prepare_command_tools(ctx, no_tools, ids)
+}
+
+fn cmd_init(cwd: &std::path::Path, no_tools: bool) -> Result<ExitCode> {
+    let ctx = Ctx::discover(cwd)?;
+    let setup = tool_bootstrap::prepare(
+        &ctx,
+        no_tools,
+        tools::TOOLS.iter().map(|t| t.id),
+        Mode::Reconcile,
+    )?;
     for line in init::bootstrap(cwd)? {
         println!("{line}");
     }
     println!();
-    println!("Bootstrap complete. Next steps:");
+    if !setup.failed.is_empty() || !setup.unavailable.is_empty() {
+        println!("Repository configured; some tool installations need attention. Next steps:");
+    } else {
+        println!("Bootstrap complete. Next steps:");
+    }
     for step in init::NEXT_STEPS {
         println!("{step}");
     }
-    ok()
+    if setup.failed.is_empty() {
+        ok()
+    } else {
+        fail(2)
+    }
 }
 
 fn cmd_status(cwd: &std::path::Path, format: &str) -> Result<ExitCode> {
@@ -559,6 +664,7 @@ fn cmd_status(cwd: &std::path::Path, format: &str) -> Result<ExitCode> {
         anyhow::bail!("unknown --format `{format}` — expected `text` or `json`");
     }
     let ctx = Ctx::discover(cwd)?;
+    tool_bootstrap::use_cached_inventory(Some(&ctx.root));
     if format == "json" {
         println!("{}", machine::status_json(&ctx)?);
         return ok();
@@ -631,6 +737,7 @@ fn cmd_verify(
     only: &[String],
     strict: bool,
     format: &str,
+    no_tools: bool,
 ) -> Result<ExitCode> {
     // An unknown format is a usage error (exit 2) BEFORE any control runs —
     // same contract as an unknown control id, and deliberately not the lax
@@ -645,6 +752,7 @@ fn cmd_verify(
     // partially-valid invocation cannot half-run and still report success.
     let named: Vec<&str> = only.iter().map(String::as_str).collect();
     controls::reject_unknown_controls(&named)?;
+    prepare_verification_tools(&ctx, cfg, &named, no_tools)?;
     // Collect first, render second: text and JSON must describe the SAME run,
     // and the exit code is computed from the same collected results.
     let results: Vec<controls::VerifyResult> = controls::CONTROLS
@@ -701,12 +809,17 @@ fn cmd_scan_local(
     submit: bool,
     dry_run: bool,
     strict: bool,
+    no_tools: bool,
 ) -> Result<ExitCode> {
     if dry_run && !submit {
         anyhow::bail!("`--dry-run` describes what `--submit` would file; pass both");
     }
 
     let ctx = Ctx::discover(cwd)?;
+    prepare_verification_tools(&ctx, ctx.require_config()?, &[], no_tools)?;
+    if submit && !dry_run {
+        prepare_command_tools(&ctx, no_tools, ["gh"])?;
+    }
     let cfg = ctx.require_config()?;
     let home = crate::signing_setup::SigningPaths::real()?.home;
 
@@ -974,10 +1087,32 @@ fn cmd_report(cwd: &std::path::Path, format: &str) -> Result<ExitCode> {
     ok()
 }
 
-fn cmd_hook(cwd: &std::path::Path, event: HookEvent) -> Result<ExitCode> {
+fn cmd_hook(cwd: &std::path::Path, event: HookEvent, no_tools: bool) -> Result<ExitCode> {
     let ctx = Ctx::discover(cwd)?;
     let code = match event {
-        HookEvent::PreCommit => hooks::hook_pre_commit(&ctx)?,
+        HookEvent::PreCommit => {
+            if let Some(cfg) = &ctx.config {
+                let mut ids = Vec::new();
+                if cfg.control_enabled_or_default("secrets") {
+                    ids.extend(
+                        ["trufflehog", "gitleaks"]
+                            .into_iter()
+                            .filter(|id| cfg.control_opt_bool("secrets", id).unwrap_or(true)),
+                    );
+                }
+                let engine = sast::engine(cfg);
+                if cfg.control_enabled_or_default("sast")
+                    && cfg.control_opt_bool("sast", "pre_commit").unwrap_or(false)
+                    && matches!(engine.as_str(), "opengrep" | "semgrep")
+                {
+                    ids.push(&engine);
+                }
+                // Respect the hook's explicit fail_open setting rather than hiding
+                // an invalid opt-out or an incomplete scanner run.
+                tool_bootstrap::prepare(&ctx, no_tools, ids, Mode::MissingOnly)?;
+            }
+            hooks::hook_pre_commit(&ctx)?
+        }
         HookEvent::CommitMsg { message_file } => hooks::hook_commit_msg(&ctx, &message_file)?,
         HookEvent::PrePush { remote: _, url } => {
             let mut stdin = String::new();
@@ -989,17 +1124,28 @@ fn cmd_hook(cwd: &std::path::Path, event: HookEvent) -> Result<ExitCode> {
     Ok(ExitCode::from(u8::try_from(code).unwrap_or(1)))
 }
 
-fn cmd_sbom(cwd: &std::path::Path, format: Option<&str>) -> Result<ExitCode> {
+fn cmd_sbom(cwd: &std::path::Path, format: Option<&str>, no_tools: bool) -> Result<ExitCode> {
     let ctx = Ctx::discover(cwd)?;
     let cfg = ctx.require_config()?;
+    prepare_command_tools(&ctx, no_tools, ["syft"])?;
     let path = sbom::generate(&ctx, cfg, format)?;
     println!("SBOM written: {}", path.display());
     ok()
 }
 
-fn cmd_scan(cwd: &std::path::Path, vex: Option<&std::path::Path>, grype: bool) -> Result<ExitCode> {
+fn cmd_scan(
+    cwd: &std::path::Path,
+    vex: Option<&std::path::Path>,
+    grype: bool,
+    no_tools: bool,
+) -> Result<ExitCode> {
     let ctx = Ctx::discover(cwd)?;
     let cfg = ctx.require_config()?;
+    let mut ids = vec!["trivy", "osv-scanner"];
+    if grype {
+        ids.extend(["grype", "syft"]);
+    }
+    prepare_command_tools(&ctx, no_tools, ids)?;
     let report = scan::run_scan(&ctx, cfg, vex)?;
     for note in &report.notes {
         println!("note: {note}");
@@ -1037,9 +1183,13 @@ fn cmd_scan(cwd: &std::path::Path, vex: Option<&std::path::Path>, grype: bool) -
     ok()
 }
 
-fn cmd_sast(cwd: &std::path::Path, expanded: bool) -> Result<ExitCode> {
+fn cmd_sast(cwd: &std::path::Path, expanded: bool, no_tools: bool) -> Result<ExitCode> {
     let ctx = Ctx::discover(cwd)?;
     let cfg = ctx.require_config()?;
+    let engine = sast::engine(cfg);
+    if matches!(engine.as_str(), "opengrep" | "semgrep") {
+        prepare_command_tools(&ctx, no_tools, [engine.as_str()])?;
+    }
     let scan = if expanded {
         println!("expanded SAST (report-only; findings do not block)");
         sast::run_expanded_sast(&ctx, cfg)?
@@ -1195,7 +1345,11 @@ fn cmd_receipt(cwd: &std::path::Path, action: ReceiptAction) -> Result<ExitCode>
     }
 }
 
-fn cmd_provenance(cwd: &std::path::Path, action: ProvenanceAction) -> Result<ExitCode> {
+fn cmd_provenance(
+    cwd: &std::path::Path,
+    action: ProvenanceAction,
+    no_tools: bool,
+) -> Result<ExitCode> {
     let ctx = Ctx::discover(cwd)?;
     match action {
         ProvenanceAction::Verify {
@@ -1205,6 +1359,7 @@ fn cmd_provenance(cwd: &std::path::Path, action: ProvenanceAction) -> Result<Exi
             source_tag,
             builder_id,
         } => {
+            prepare_command_tools(&ctx, no_tools, ["slsa-verifier"])?;
             let output = provenance::verify_artifact(
                 &ctx,
                 &provenance::ProvenanceArgs {
@@ -1224,6 +1379,7 @@ fn cmd_provenance(cwd: &std::path::Path, action: ProvenanceAction) -> Result<Exi
             identity,
             issuer,
         } => {
+            prepare_command_tools(&ctx, no_tools, ["cosign"])?;
             let output =
                 provenance::cosign_verify_blob(&ctx, &artifact, &bundle, &identity, &issuer)?;
             println!("{output}");
@@ -1262,8 +1418,9 @@ fn cmd_dtrack(cwd: &std::path::Path, action: DtrackAction) -> Result<ExitCode> {
     }
 }
 
-fn cmd_guac(cwd: &std::path::Path, action: GuacAction) -> Result<ExitCode> {
+fn cmd_guac(cwd: &std::path::Path, action: GuacAction, no_tools: bool) -> Result<ExitCode> {
     let ctx = Ctx::discover(cwd)?;
+    prepare_command_tools(&ctx, no_tools, ["guacone"])?;
     match action {
         GuacAction::Ingest { dir } => {
             println!("{}", observability::guac_ingest(&ctx, dir.as_deref())?);
@@ -1296,8 +1453,9 @@ fn cmd_vex(cwd: &std::path::Path, action: VexAction) -> Result<ExitCode> {
     }
 }
 
-fn cmd_oras(cwd: &std::path::Path, action: OrasAction) -> Result<ExitCode> {
+fn cmd_oras(cwd: &std::path::Path, action: OrasAction, no_tools: bool) -> Result<ExitCode> {
     let ctx = Ctx::discover(cwd)?;
+    prepare_command_tools(&ctx, no_tools, ["oras"])?;
     match action {
         OrasAction::Push { reference, file } => {
             println!("{}", observability::oras_push(&ctx, &reference, &file)?);
@@ -1436,7 +1594,9 @@ fn cmd_agent_key(action: AgentKeyAction) -> Result<ExitCode> {
     }
 }
 
-fn cmd_tools() -> Result<ExitCode> {
+fn cmd_tools(cwd: &std::path::Path) -> Result<ExitCode> {
+    let repo = Ctx::discover(cwd).ok();
+    tool_bootstrap::use_cached_inventory(repo.as_ref().map(|ctx| ctx.root.as_path()));
     println!("{:<14} {:<10} {:<12} status", "tool", "pin", "found");
     for spec in tools::TOOLS {
         match tools::detect(spec) {

@@ -23,6 +23,7 @@ const GENERAL_KEYS: &[(&str, &str)] = &[
     ("protected_branches", "array"),
     ("fail_open", "boolean"),
     ("github_repo", "string"),
+    ("auto_install_tools", "boolean"),
 ];
 
 /// The type the registry's own default for an option has. Deriving the
@@ -292,6 +293,16 @@ impl Config {
             .unwrap_or(false)
     }
 
+    /// Default on, including for existing config files without this key.
+    pub fn auto_install_tools(&self) -> bool {
+        self.table
+            .get("general")
+            .and_then(toml::Value::as_table)
+            .and_then(|g| g.get("auto_install_tools"))
+            .and_then(toml::Value::as_bool)
+            .unwrap_or(true)
+    }
+
     pub fn github_repo(&self) -> Option<String> {
         self.table
             .get("general")
@@ -350,6 +361,8 @@ pub fn default_config_toml(repo_slug: Option<&str>) -> String {
         "# fail_open = true would let hooks pass when scanners are missing. Keep false.\n",
     );
     out.push_str("fail_open = false\n");
+    out.push_str("# Set false to disable automatic installs/updates to reviewed tool pins.\n");
+    out.push_str("auto_install_tools = true\n");
     match repo_slug {
         Some(slug) => {
             let _ = writeln!(out, "github_repo = \"{slug}\"");

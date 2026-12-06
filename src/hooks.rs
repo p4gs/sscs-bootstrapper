@@ -525,8 +525,12 @@ pub fn stage_to_tempdir(ctx: &Ctx) -> Result<(tempfile::TempDir, Vec<String>)> {
 
 pub fn hook_pre_commit(ctx: &Ctx) -> Result<i32> {
     let Some(cfg) = ctx.config.as_ref() else {
-        eprintln!("sscsb: no config — run `sscsb init` (allowing commit)");
-        return Ok(0);
+        eprintln!(
+            "sscsb: BLOCKED (fail-closed): no .sscsb/config.toml. Run `sscsb init` \
+             to restore policy, or remove the SSCSB hook configuration if this repository \
+             intentionally no longer uses SSCSB."
+        );
+        return Ok(1);
     };
     let mut blocked = false;
 
@@ -599,7 +603,8 @@ pub fn hook_pre_commit(ctx: &Ctx) -> Result<i32> {
 }
 
 /// Run TruffleHog + Gitleaks over staged content. Returns findings.
-/// Errors when NO enabled scanner could run (caller applies fail-open policy).
+/// Errors when any requested scanner could not complete and no finding is known.
+/// A finding always blocks, even when another scanner failed and fail_open is true.
 ///
 /// **`--results=verified,unknown` (never `--no-verification`) is a deliberate
 /// ruling, not an oversight (issue #41, owner decision 2026-09-10).** A
@@ -623,90 +628,97 @@ fn run_secret_scan_staged(ctx: &Ctx, cfg: &Config) -> Result<Vec<String>> {
         return Ok(Vec::new());
     }
     let mut findings = Vec::new();
-    let mut ran = 0u32;
-    let mut degrade = Vec::new();
-
-    if want_th {
-        if tools::is_available("trufflehog") {
-            ran += 1;
-            let dir_arg = dir.path().display().to_string();
-            let out = exec::run(
-                "trufflehog",
-                &[
-                    "filesystem",
-                    &dir_arg,
-                    "--no-update",
-                    "--fail",
-                    "--json",
-                    "--results=verified,unknown",
-                ],
-                None,
-            )?;
-            match out.status {
-                0 => {}
-                TRUFFLEHOG_FINDINGS_EXIT => {
-                    findings.extend(parse_trufflehog_findings(&out.stdout));
-                }
-                code => anyhow::bail!("trufflehog failed (exit {code}): {}", out.stderr.trim()),
-            }
-        } else {
-            degrade.push(tools::degrade_message("trufflehog", ctx.platform));
+    let mut unavailable = Vec::new();
+    for (wanted, tool, scan) in [
+        (
+            want_th,
+            "trufflehog",
+            staged_trufflehog as StagedSecretScanner,
+        ),
+        (want_gl, "gitleaks", staged_gitleaks as StagedSecretScanner),
+    ] {
+        if !wanted {
+            continue;
+        }
+        if !tools::is_available(tool) {
+            unavailable.push(tools::degrade_message(tool, ctx.platform));
+            continue;
+        }
+        match scan(ctx, dir.path()) {
+            Ok(found) => findings.extend(found),
+            Err(err) => unavailable.push(format!("{tool}: {err:#}")),
         }
     }
-
-    if want_gl {
-        if tools::is_available("gitleaks") {
-            ran += 1;
-            let report = tempfile::NamedTempFile::new()?;
-            let report_arg = report.path().display().to_string();
-            let dir_arg = dir.path().display().to_string();
-            let exit_arg = GITLEAKS_FINDINGS_EXIT.to_string();
-            let mut args: Vec<&str> = vec![
-                "dir",
-                &dir_arg,
-                "--no-banner",
-                "--redact",
-                "--exit-code",
-                &exit_arg,
-                "--report-format",
-                "json",
-                "--report-path",
-                &report_arg,
-            ];
-            let repo_gitleaks = ctx.root.join(".gitleaks.toml");
-            let cfg_arg = repo_gitleaks.display().to_string();
-            if repo_gitleaks.is_file() {
-                args.push("--config");
-                args.push(&cfg_arg);
-            }
-            let out = exec::run("gitleaks", &args, None)?;
-            match out.status {
-                0 => {}
-                code if code == GITLEAKS_FINDINGS_EXIT => {
-                    let json = std::fs::read_to_string(report.path()).unwrap_or_default();
-                    findings.extend(parse_gitleaks_findings(&json));
-                }
-                code => anyhow::bail!("gitleaks failed (exit {code}): {}", out.stderr.trim()),
-            }
-        } else {
-            degrade.push(tools::degrade_message("gitleaks", ctx.platform));
+    if !want_th && !want_gl {
+        unavailable.push("both scanners disabled in config".into());
+    }
+    if !unavailable.is_empty() {
+        let detail = unavailable.join(" | ");
+        if findings.is_empty() {
+            anyhow::bail!("requested secret scanning incomplete: {detail}");
         }
-    }
-
-    if ran == 0 {
-        anyhow::bail!(
-            "no secret scanner could run: {}",
-            if degrade.is_empty() {
-                "both scanners disabled in config".to_string()
-            } else {
-                degrade.join(" | ")
-            }
-        );
-    }
-    for d in degrade {
-        eprintln!("sscsb: degraded — {d}");
+        // Continue collecting findings even after a scanner error. Returning
+        // only an operational error would allow known findings under fail_open.
+        eprintln!("sscsb: requested secret scanning incomplete: {detail}");
     }
     Ok(findings)
+}
+
+type StagedSecretScanner = fn(&Ctx, &Path) -> Result<Vec<String>>;
+
+fn staged_trufflehog(_ctx: &Ctx, dir: &Path) -> Result<Vec<String>> {
+    let dir_arg = dir.display().to_string();
+    let out = exec::run(
+        "trufflehog",
+        &[
+            "filesystem",
+            &dir_arg,
+            "--no-update",
+            "--fail",
+            "--json",
+            "--results=verified,unknown",
+        ],
+        None,
+    )?;
+    match out.exit_code() {
+        Some(0) => Ok(Vec::new()),
+        Some(TRUFFLEHOG_FINDINGS_EXIT) => Ok(parse_trufflehog_findings(&out.stdout)),
+        _ => anyhow::bail!("staged scan failed ({})", out.termination()),
+    }
+}
+
+fn staged_gitleaks(ctx: &Ctx, dir: &Path) -> Result<Vec<String>> {
+    let report = tempfile::NamedTempFile::new()?;
+    let report_arg = report.path().display().to_string();
+    let dir_arg = dir.display().to_string();
+    let exit_arg = GITLEAKS_FINDINGS_EXIT.to_string();
+    let mut args: Vec<&str> = vec![
+        "dir",
+        &dir_arg,
+        "--no-banner",
+        "--redact",
+        "--exit-code",
+        &exit_arg,
+        "--report-format",
+        "json",
+        "--report-path",
+        &report_arg,
+    ];
+    let repo_gitleaks = ctx.root.join(".gitleaks.toml");
+    let cfg_arg = repo_gitleaks.display().to_string();
+    if repo_gitleaks.is_file() {
+        args.push("--config");
+        args.push(&cfg_arg);
+    }
+    let out = exec::run("gitleaks", &args, None)?;
+    match out.exit_code() {
+        Some(0) => Ok(Vec::new()),
+        Some(GITLEAKS_FINDINGS_EXIT) => {
+            let json = std::fs::read_to_string(report.path()).unwrap_or_default();
+            Ok(parse_gitleaks_findings(&json))
+        }
+        _ => anyhow::bail!("staged scan failed ({})", out.termination()),
+    }
 }
 
 pub fn parse_trufflehog_findings(stdout: &str) -> Vec<String> {
@@ -744,6 +756,11 @@ pub fn parse_gitleaks_findings(stdout: &str) -> Vec<String> {
     let Ok(items) = serde_json::from_str::<Vec<serde_json::Value>>(&stdout[start..]) else {
         return vec!["gitleaks: leaks reported".to_string()];
     };
+    // Called only on the scanner's findings exit code. Even an empty or
+    // unreadable report cannot turn that positive signal into a clean gate.
+    if items.is_empty() {
+        return vec!["gitleaks: leaks reported".to_string()];
+    }
     items
         .iter()
         .map(|v| {
@@ -2752,9 +2769,9 @@ ssh_public_key = "ssh-ed25519 AAAAAIKEY agent@example.com"
     // ─────────────────────────── hook_pre_commit ───────────────────────────
 
     #[test]
-    fn hook_pre_commit_without_config_allows_the_commit() {
+    fn hook_pre_commit_without_config_blocks_the_commit() {
         let (_d, ctx) = bare_repo();
-        assert_eq!(pre_commit(&ctx), 0);
+        assert_eq!(pre_commit(&ctx), 1);
     }
 
     #[test]
@@ -2809,6 +2826,63 @@ ssh_public_key = "ssh-ed25519 AAAAAIKEY agent@example.com"
             0,
             "fail_open=true must let the commit through with only a warning"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hook_pre_commit_secret_unavailable_scanner_blocks_unless_opted_out() {
+        let (_d, ctx) = test_repo();
+        write_file(&ctx, "a.txt", "ordinary staged content\n");
+        stage(&ctx, "a.txt");
+        let original = std::fs::read_to_string(ctx.config_path()).unwrap();
+
+        crate::testutil::with_env(|lock| {
+            lock.fake_tool("trufflehog", "#!/bin/sh\nexit 2\n");
+            lock.fake_tool("gitleaks", "#!/bin/sh\necho 'gitleaks 8.30.1'\n");
+            assert_eq!(hook_pre_commit(&ctx).unwrap(), 1, "one missing scanner");
+
+            for config in [
+                original.replace("trufflehog = true", "trufflehog = false"),
+                original.replace("fail_open = false", "fail_open = true"),
+            ] {
+                std::fs::write(ctx.config_path(), config).unwrap();
+                let configured = Ctx::discover(&ctx.root).unwrap();
+                assert_eq!(hook_pre_commit(&configured).unwrap(), 0, "explicit opt-out");
+            }
+        });
+    }
+
+    #[test]
+    fn empty_gitleaks_findings_report_still_blocks() {
+        assert_eq!(parse_gitleaks_findings("[]"), ["gitleaks: leaks reported"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hook_pre_commit_secret_finding_still_blocks_after_other_scanner_errors() {
+        let (_d, ctx) = test_repo();
+        write_file(&ctx, "a.txt", "ordinary staged content\n");
+        stage(&ctx, "a.txt");
+        let config = std::fs::read_to_string(ctx.config_path())
+            .unwrap()
+            .replace("fail_open = false", "fail_open = true");
+        std::fs::write(ctx.config_path(), config).unwrap();
+        let ctx = Ctx::discover(&ctx.root).unwrap();
+
+        crate::testutil::with_env(|lock| {
+            // Version probes succeed. Scanner exit codes distinguish missing
+            // evidence from a real finding, even before report parsing.
+            lock.fake_tool("trufflehog", "#!/bin/sh\n[ \"$1\" = --version ] && { echo 'trufflehog 3.95.9'; exit 0; }; exit 2\n");
+            lock.fake_tool(
+                "gitleaks",
+                &format!("#!/bin/sh\n[ \"$1\" = version ] && {{ echo 'gitleaks 8.30.1'; exit 0; }}; exit {GITLEAKS_FINDINGS_EXIT}\n"),
+            );
+            assert_eq!(
+                hook_pre_commit(&ctx).unwrap(),
+                1,
+                "fail_open must not permit known findings"
+            );
+        });
     }
 
     #[test]

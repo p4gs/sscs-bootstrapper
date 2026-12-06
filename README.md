@@ -36,7 +36,7 @@ and OSV-Scanner find the vulnerabilities. Cosign signs. slsa-verifier verifies.
 tools are actually present on your machine.
 
 ```
-sscsb init      # config, hooks, policies, SHA-pinned CI templates
+sscsb init      # reviewed tools, config, hooks, policies, SHA-pinned CI templates
 sscsb status    # every control: enabled? tool installed?
 sscsb verify    # prove each enabled control actually works, here, now
 sscsb report    # control → SLSA / SSDF / CRA coverage
@@ -67,10 +67,11 @@ cannot land it.
 generated from the control registry itself, so the config and the code cannot
 drift apart. Secure defaults on. If you disable a control, its code does not run.
 
-**A missing tool degrades loudly, never silently.** If Trivy isn't installed,
-`sscsb verify` says so, tells you the pinned version and how to install it, and
-reports `DEGRADED` — it does not quietly pass. Nothing here claims to protect you
-with a tool that isn't there.
+**SSCSB provisions reviewed tool versions by default.** It keeps a compatible
+tool already at the pin, or downloads a verified release into a private,
+versioned cache. It never overwrites your package manager's tools. Missing
+platform assets, unsuccessful checks, and explicitly disabled installs remain
+visible. A configured pre-commit secret scanner that cannot run blocks by default.
 
 ## Threat & Control Model
 
@@ -179,8 +180,12 @@ sscsb verify
 it after an upgrade; it will not clobber your edits.
 
 External tools are **pinned** — `sscsb tools` prints the exact version `sscsb`
-expects and where each one was found. Nothing installs `latest`, and nothing is
-installed behind your back.
+expects and where each one was found. `sscsb tools sync` reconciles supported
+tools without rewriting repository files. Installations never use a floating
+`latest`. Turn off automatic tools on the command line (`--no-auto-tools`), in
+the environment (`SSCSB_NO_AUTO_TOOLS=1`), or in `.sscsb/config.toml`
+(`[general] auto_install_tools = false`). See [tool bootstrapping](docs/tool-bootstrap.md)
+for entry points, platform limitations, and SSCSB's reviewed pin-bump process.
 
 ## The six phases
 

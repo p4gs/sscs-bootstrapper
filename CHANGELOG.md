@@ -8,6 +8,19 @@ versions.
 
 ## [Unreleased]
 
+### Added
+
+- Default installation and reconciliation to reviewed tool pins using a
+  private cache and exact official release SHA-256 hashes. Added
+  `sscsb tools sync`, three opt-out channels, and a separate SSCSB command
+  and CI report for reviewing pin bumps. See [tool bootstrapping](docs/tool-bootstrap.md).
+
+### Changed
+
+- Pre-commit requires configured secret scanners to finish, unless explicitly
+  opting into fail-open or disabling a scanner. An installed hook with missing
+  policy fails closed and explains how to restore the config.
+
 ## [0.5.0] - 2026-11-25
 
 ### Added

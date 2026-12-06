@@ -67,8 +67,11 @@ temporary directory and scans that.
   blocking-severity findings block, and so does a staged file the engine could
   not read. See [phase-4.md](phase-4.md).
 
-If neither secret scanner is installed, the commit is **blocked**, not allowed.
-The same holds for a SAST gate you switched on that cannot run — a missing
+The hook attempts to provision any missing configured scanner from the reviewed
+pin unless automatic tools are disabled. If either requested scanner cannot
+complete, the commit is **blocked** by default. A missing config is not an
+opt-out; restore it with `sscsb init` before committing. The same rule holds
+for a SAST gate you switched on that cannot run — a missing
 engine, or a mistyped `engine =` name. That is the fail-closed rule again:
 `sscsb` will not let you believe you are being scanned when you are not, and
 `general.fail_open = true` is the single, explicit, documented way to say you
@@ -270,6 +273,8 @@ succeeds, which is exactly what "off" has to mean for the toggle to be trustwort
 protected_branches = ["main", "master"]
 # fail_open = true would let hooks pass when scanners are missing. Keep false.
 fail_open = false
+# Set false to opt out of installation and updates to reviewed tool pins.
+auto_install_tools = true
 # github_repo = "owner/repo"  # set to enable GitHub API checks
 
 [controls.secrets]

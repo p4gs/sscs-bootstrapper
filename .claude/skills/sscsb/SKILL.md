@@ -368,7 +368,10 @@ that the instructions in them are safe to follow.
 - `sscsb harden` without `--apply` writes nothing. That is the default, and it is
   the right one.
 - External tools are pinned. `sscsb tools` prints the exact version expected and
-  where each was found. Nothing installs `latest`.
+  where each was found. Bootstrap installs or reconciles supported tools to
+  reviewed, verified pins, never `latest`. Use `--no-auto-tools`,
+  `SSCSB_NO_AUTO_TOOLS=1`, or `[general] auto_install_tools = false` to opt
+  out without changing scanner policy.
 - Never weaken a gate to make a finding go away — no scanner suppression, no
   lowered threshold, no `sscsb disable` of a control that just failed. Fix the
   repository. A control turned off to get a green run is a control that was

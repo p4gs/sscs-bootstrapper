@@ -502,7 +502,7 @@ fn agents_md_degraded_does_not_require_a_missing_tool() {
     );
 }
 
-/// `init` takes no flags — no `--force`, no `--dry-run`. The doc never said
+/// `init` has one bootstrap opt-out, no `--force` or `--dry-run`. The doc never said
 /// so, and an agent that wanted to regenerate a CI template had no way to
 /// learn that deleting the file is the only route.
 #[test]
@@ -514,7 +514,7 @@ fn agents_md_init_flag_claim_matches_the_binary() {
         .expect("runs");
     let help = String::from_utf8(out.stdout).expect("utf-8");
 
-    let flags: Vec<String> = help
+    let mut flags: Vec<String> = help
         .lines()
         .skip_while(|l| !l.starts_with("Options:"))
         .skip(1)
@@ -523,15 +523,11 @@ fn agents_md_init_flag_claim_matches_the_binary() {
         .map(str::to_string)
         .collect();
 
-    assert_eq!(
-        flags,
-        vec!["--help".to_string()],
-        "`sscsb init` grew a flag. That is fine — but AGENTS.md states it takes \
-         none, so update the doc's init section and this guard together."
-    );
+    flags.sort();
+    assert_eq!(flags, ["--help", "--no-auto-tools"]);
     assert!(
-        AGENTS_MD.contains("takes no flags"),
-        "AGENTS.md must say `init` takes no flags, and that deleting a file is \
+        AGENTS_MD.contains("`--no-auto-tools`"),
+        "AGENTS.md must document the opt-out and that deleting a file is \
          the only way to regenerate it"
     );
 }

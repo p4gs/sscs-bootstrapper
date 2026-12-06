@@ -28,6 +28,12 @@ concurrency:
 permissions:
   contents: read
 
+# Integration and scanner fixtures use already provisioned tools or fake PATH
+# entries. Exercise installer verification with offline fixture tests, not
+# mutable upstream networking during cargo test.
+env:
+  SSCSB_NO_AUTO_TOOLS: '1'
+
 jobs:
   lint:
     runs-on: ubuntu-latest
