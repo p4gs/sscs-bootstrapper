@@ -4,8 +4,80 @@
 //! interpolation).
 
 use anyhow::{Context, Result};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+#[derive(Clone)]
+struct NodeLauncher {
+    node: PathBuf,
+    cli: PathBuf,
+}
+
+thread_local! {
+    static MANAGED_PYTHON: RefCell<HashMap<&'static str, crate::python_bootstrap::PythonTool>> = RefCell::new(HashMap::new());
+    static MANAGED_NPM: RefCell<Option<NodeLauncher>> = const { RefCell::new(None) };
+    static BLOCKED_TOOLS: RefCell<HashSet<&'static str>> = RefCell::new(HashSet::new());
+    static MANAGED_TOOLS: RefCell<HashMap<&'static str, PathBuf>> = RefCell::new(HashMap::new());
+}
+
+pub(crate) fn select_managed_tool(bin: &'static str, path: PathBuf) {
+    BLOCKED_TOOLS.with(|tools| tools.borrow_mut().remove(bin));
+    MANAGED_TOOLS.with(|tools| tools.borrow_mut().insert(bin, path));
+}
+
+pub(crate) fn select_managed_npm(node: PathBuf, cli: PathBuf) {
+    BLOCKED_TOOLS.with(|tools| tools.borrow_mut().remove("npm"));
+    MANAGED_NPM.with(|launcher| launcher.replace(Some(NodeLauncher { node, cli })));
+}
+
+fn npm_launcher(bin: &str) -> Option<NodeLauncher> {
+    if bin == "npm" {
+        MANAGED_NPM.with(|launcher| launcher.borrow().clone())
+    } else {
+        None
+    }
+}
+
+pub(crate) fn select_managed_python(bin: &'static str, tool: crate::python_bootstrap::PythonTool) {
+    BLOCKED_TOOLS.with(|tools| tools.borrow_mut().remove(bin));
+    MANAGED_PYTHON.with(|launchers| launchers.borrow_mut().insert(bin, tool));
+}
+
+fn python_launcher(bin: &str) -> Option<(PathBuf, PathBuf, &'static str)> {
+    MANAGED_PYTHON.with(|launchers| {
+        launchers
+            .borrow()
+            .get(bin)
+            .map(|tool| (tool.python.clone(), tool.target.clone(), tool.module))
+    })
+}
+
+pub(crate) fn managed_python_target(bin: &str) -> Option<PathBuf> {
+    if is_blocked_tool(bin) {
+        return None;
+    }
+    python_launcher(bin).map(|(_, target, _)| target)
+}
+
+fn interpreter_loader_key(key: &str) -> bool {
+    key.starts_with("PYTHON") || key.starts_with("DYLD_") || key.starts_with("LD_")
+}
+pub(crate) fn block_untrusted_tool(bin: &'static str) {
+    BLOCKED_TOOLS.with(|tools| tools.borrow_mut().insert(bin));
+}
+
+fn is_blocked_tool(bin: &str) -> bool {
+    BLOCKED_TOOLS.with(|tools| tools.borrow().contains(bin))
+}
+
+pub(crate) fn managed_tool(bin: &str) -> Option<PathBuf> {
+    npm_launcher(bin)
+        .map(|launcher| launcher.cli)
+        .or_else(|| managed_python_target(bin))
+        .or_else(|| MANAGED_TOOLS.with(|tools| tools.borrow().get(bin).cloned()))
+}
 
 /// The -1 `status` placeholder used when a child has no exit code at all.
 /// It is a sentinel, never a code: read it through [`CmdOutput::exit_code`].
@@ -126,8 +198,43 @@ fn run_raw(
     stdin: Option<&[u8]>,
     env: &[(&str, &std::ffi::OsStr)],
 ) -> Result<RawOutput> {
-    let mut cmd = Command::new(bin);
+    if is_blocked_tool(bin) {
+        anyhow::bail!("refusing to execute an unverified repository-local tool: {bin}");
+    }
+    let npm = npm_launcher(bin);
+    let python = python_launcher(bin);
+    let mut cmd = if let Some((interpreter, target, module)) = &python {
+        let mut command = Command::new(interpreter);
+        command
+            .args(["-I", "-S", "-B", "-c", crate::python_bootstrap::LAUNCH])
+            .arg(target)
+            .arg(module);
+        command
+    } else if let Some(npm) = &npm {
+        let mut command = Command::new(&npm.node);
+        command.arg(&npm.cli);
+        command
+    } else {
+        Command::new(managed_tool(bin).unwrap_or_else(|| PathBuf::from(bin)))
+    };
     cmd.args(args).envs(env.iter().copied());
+    if npm.is_some() {
+        cmd.env_remove("NODE_OPTIONS")
+            .env_remove("NODE_PATH")
+            .env_remove("NODE_COMPILE_CACHE");
+    }
+    if python.is_some() {
+        for (key, _) in std::env::vars_os() {
+            if key.to_str().is_some_and(interpreter_loader_key) {
+                cmd.env_remove(key);
+            }
+        }
+        for (key, _) in env {
+            if interpreter_loader_key(key) {
+                cmd.env_remove(key);
+            }
+        }
+    }
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
@@ -238,7 +345,10 @@ fn is_executable_file(path: &Path) -> bool {
 /// This is the root of the class: every orchestrated tool — cosign,
 /// slsa-verifier, guacone, oras, witness, gh — resolves through here.
 pub fn find_in_path(bin: &str) -> Option<PathBuf> {
-    find_in(&std::env::var_os("PATH")?, bin)
+    if is_blocked_tool(bin) {
+        return None;
+    }
+    managed_tool(bin).or_else(|| find_in(&std::env::var_os("PATH")?, bin))
 }
 
 /// The lookup itself, against an explicit PATH value.
@@ -292,6 +402,72 @@ pub fn git_bytes(args: &[&str], cwd: &Path) -> Result<RawOutput> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_npm_uses_fixed_node_script_and_strips_node_injection_env() {
+        let root = tempfile::tempdir().unwrap();
+        let script = root.path().join("npm fixture.js");
+        std::fs::write(
+            &script,
+            "#!fixture\nif [ \"${NODE_OPTIONS+x}${NODE_PATH+x}${NODE_COMPILE_CACHE+x}\" ]; then exit 4; fi\nprintf '%s' \"$1\"\n",
+        ).unwrap();
+        select_managed_npm(PathBuf::from("/bin/sh"), script.clone());
+        let injected = std::ffi::OsStr::new("must-not-be-passed");
+        let output = run_env(
+            "npm",
+            &["--version"],
+            None,
+            &[
+                ("NODE_OPTIONS", injected),
+                ("NODE_PATH", injected),
+                ("NODE_COMPILE_CACHE", injected),
+            ],
+        )
+        .unwrap();
+        assert!(output.success(), "{}", output.stderr);
+        assert_eq!(output.stdout, "--version");
+        assert_eq!(find_in_path("npm"), Some(script));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn managed_python_uses_isolation_and_passes_target_as_literal_argument() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let python = root.path().join("fixture-python");
+        let target = root.path().join("tool package and cache");
+        std::fs::write(
+            &python,
+            r#"#!/bin/sh
+test -z "$PYTHONPATH" || exit 4
+test -z "$LD_LIBRARY_PATH" || exit 4
+test "$1 $2 $3 $4" = "-I -S -B -c" || exit 4
+test "$7" = "model_signing" || exit 4
+printf '%s:%s' "$6" "$8"
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&python, std::fs::Permissions::from_mode(0o700)).unwrap();
+        select_managed_python(
+            "model_signing",
+            crate::python_bootstrap::PythonTool {
+                python,
+                target: target.clone(),
+                module: "model_signing",
+            },
+        );
+        let injected = std::ffi::OsStr::new("must-not-be-passed");
+        let output = run_env(
+            "model_signing",
+            &["--version"],
+            None,
+            &[("PYTHONPATH", injected), ("LD_LIBRARY_PATH", injected)],
+        )
+        .unwrap();
+        assert!(output.success(), "{}", output.stderr);
+        assert_eq!(output.stdout, format!("{}:--version", target.display()));
+    }
 
     #[test]
     fn run_captures_stdout_and_status() {

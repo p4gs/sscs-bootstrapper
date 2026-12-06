@@ -1,6 +1,6 @@
 //! Registry of every external tool sscsb orchestrates: pinned known-good
-//! versions, detection, and per-platform install hints. This module is the
-//! SINGLE place versions are pinned — nothing in sscsb ever fetches "latest".
+//! versions, detection, and per-platform install hints. Installed versions are
+//! tied to the reviewed asset catalog; upstream discovery only proposes bumps.
 //!
 //! Pins were resolved against upstream releases on 2026-07-12.
 
@@ -12,7 +12,7 @@ use std::path::Path;
 pub struct ToolSpec {
     pub id: &'static str,
     pub bin: &'static str,
-    /// Known-good pinned version (minimum recommended).
+    /// Reviewed version used by automatic provisioning.
     pub pinned_version: &'static str,
     pub version_args: &'static [&'static str],
     pub homepage: &'static str,
@@ -256,6 +256,26 @@ pub fn spec(id: &str) -> Option<&'static ToolSpec> {
 /// impostor needs checksum or signature pinning of the binary itself, which is
 /// a separate control, not a detection tweak.
 pub fn detect(spec: &ToolSpec) -> ToolStatus {
+    // An installed Python wheel closure was already validated against its
+    // reviewed exact metadata and entry point. Inventory itself doesn't run
+    // scanner package code or load interpreter startup extensions.
+    if let Some(path) = exec::managed_python_target(spec.bin) {
+        return ToolStatus::Found {
+            path: path.display().to_string(),
+            version: Some(spec.pinned_version.to_owned()),
+        };
+    }
+    // ssh-tpm-agent is a daemon and has no version flag for the pinned release.
+    // Never start it merely to inventory a tool. The installer authenticated
+    // the managed binary; an unmanaged one has an unknown version.
+    if spec.id == "ssh-tpm-agent" {
+        return exec::find_in_path(spec.bin).map_or(ToolStatus::Missing, |path| {
+            ToolStatus::Found {
+                path: path.display().to_string(),
+                version: exec::managed_tool(spec.bin).map(|_| spec.pinned_version.to_owned()),
+            }
+        });
+    }
     let Some(path) = exec::find_in_path(spec.bin) else {
         return ToolStatus::Missing;
     };

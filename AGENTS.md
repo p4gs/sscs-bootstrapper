@@ -45,7 +45,7 @@ cargo build --release && install -m 0755 target/release/sscsb /usr/local/bin/ssc
 ## The core loop
 
 ```sh
-sscsb init           # bootstrap: config, hooks, policies, SHA-pinned CI templates
+sscsb init           # bootstrap: reviewed tools, config, hooks, policies, pinned CI
 sscsb deps baseline  # bless the dependencies already in the manifests
 sscsb status         # every control: enabled? tool installed?
 sscsb verify         # prove each enabled control actually works, here, now
@@ -89,9 +89,19 @@ never in a shim: a re-init will eat it, and you will not be told.
 rule, appended, and only when git reports that path is not already ignored. Your
 own rules and their order are untouched.
 
-`sscsb init` takes no flags — there is no `--force` and no `--dry-run`, and both
-exit `2`. To regenerate a kept file, delete it and re-run; the run log tells you
+`sscsb init` accepts the global `--no-auto-tools` opt-out, but not `--force` or
+`--dry-run`. Use `SSCSB_NO_AUTO_TOOLS=1` for unattended offline jobs, or
+`[general] auto_install_tools = false` in persistent config. The opt-outs do
+not disable any scanner or weaken its gate. To regenerate a kept file, delete it and re-run; the run log tells you
 so, line by line (`keep … (exists — delete to regenerate)`).
+
+## Tool pins
+
+SSCSB installs exact reviewed tool versions, never a floating latest release.
+`sscsb tools propose-pins` is a separate maintainer operation that proposes
+upstream version changes without modifying trusted pins or executing candidates.
+See [tool bootstrapping](docs/tool-bootstrap.md). Do not approve a checksum,
+platform, or source change unless its evidence is independently reviewable.
 
 ## Exit codes
 
@@ -143,7 +153,7 @@ only one of four reasons:
 
 | Reason | The line looks like | What you do |
 |--------|---------------------|-------------|
-| Tool missing | `witness not found on PATH … Pinned known-good version: 0.12.0` | Install that tool at the pinned version. `sscsb tools` lists every pin. |
+| Tool missing | `witness not found on PATH … Pinned known-good version: 0.12.0` | Use `sscsb tools sync <tool>` or the upstream guidance if no supported asset exists. |
 | No GitHub repo | `no GitHub repo configured (general.github_repo) and no origin remote` | Set `general.github_repo` in `.sscsb/config.toml`, or add an origin remote. |
 | Empty policy | `no approved signers configured` | Add a signer to `.sscsb/policy/signers.toml`. |
 | Setup incomplete | `human-local: incomplete — run sscsb signing setup human-local` | Run the command the line names. |
@@ -170,7 +180,7 @@ Every command below exists in the binary. Run `sscsb <command> --help` for flags
 
 | Command | Purpose |
 |---------|---------|
-| `sscsb init` | Bootstrap the repo — config, hooks, policies, CI templates. Idempotent, takes no flags; see [What `init` rewrites](#what-init-rewrites). |
+| `sscsb init` | Bootstrap the repo — config, hooks, policies, CI templates. Idempotent, supports `--no-auto-tools`; see [What `init` rewrites](#what-init-rewrites). |
 | `sscsb status [--format text\|json]` | Every control with enabled state and tool availability. |
 | `sscsb verify [controls...] [--strict] [--format text\|json]` | Verify all enabled controls, or only the named ones. An id that is not a real control exits `2` and runs nothing — including when other named ids are valid. JSON output is schema-versioned; exit codes are identical in both formats. |
 | `sscsb scan --local [--submit] [--dry-run] [--strict]` | Produce a **local-lane** record for the public directory: a directory `ScanRecord` (the site's own schema — `schema_version` 1, `methodology_version` 1) bound to this repo and commit, written to the **committed** path `.sscsb/scan-record.local.json` and signed with git's own signing key (`gpg.format`, `user.signingkey`, `gpg.ssh.program`) as a detached SSHSIG in the `sscsb-scan-record` namespace at `.sscsb/scan-record.local.json.sig`. Commit and push both — the submission is a pointer, and the directory reads them from the public repository. Refuses — exit `2`, nothing written — when no SSH signing key is configured, when the key is absent from the committed `.sscsb/policy/allowed_signers` or not granted that namespace, when the working tree has tracked changes (the lane's own two output files excepted), or when there is no `origin` remote. Rejected together with `--vex`/`--grype`, which shape the vulnerability scan. `--submit` files the pointer with `gh`; `--dry-run` prints it instead. It proves a repository-approved signer asserted the result at a commit — **not** that CI ran the scan — so a row only counts where either no independent observation is possible, or an independent record agrees with it. The one normative statement of namespace/paths/shape/command is the contract block in [docs/local-scan.md](docs/local-scan.md). |
