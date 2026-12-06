@@ -120,8 +120,12 @@ fn trusted_node(repo: &Path) -> Result<PathBuf> {
         "Node.js must resolve through an absolute PATH entry"
     );
     let resolved = candidate.canonicalize()?;
+    let repo = repo.canonicalize()?;
+    let entry_dir = candidate
+        .parent()
+        .context("Node.js PATH entry has no parent")?;
     ensure!(
-        !resolved.starts_with(repo.canonicalize()?),
+        !entry_dir.canonicalize()?.starts_with(&repo) && !resolved.starts_with(&repo),
         "will not run repository-local Node.js"
     );
     let meta = fs::symlink_metadata(&resolved)?;
@@ -133,19 +137,20 @@ fn trusted_node(repo: &Path) -> Result<PathBuf> {
     {
         use std::os::unix::fs::MetadataExt;
         let euid = rustix::process::geteuid().as_raw();
-        ensure!(
-            (meta.uid() == euid || meta.uid() == 0) && meta.mode() & 0o022 == 0,
-            "Node.js must be owned by the user or root and not writable by other users"
-        );
+        for path in resolved.ancestors() {
+            let meta = fs::symlink_metadata(path)?;
+            ensure!(
+                (meta.uid() == euid || meta.uid() == 0) && meta.mode() & 0o022 == 0,
+                "Node.js and its directories must be owned by the user or root and not writable by other users"
+            );
+        }
     }
-    let output = Command::new(&resolved)
+    let mut command = Command::new(&resolved);
+    command
         .arg("--version")
-        .current_dir(resolved.parent().context("Node.js has no parent")?)
-        .env_remove("NODE_OPTIONS")
-        .env_remove("NODE_PATH")
-        .env_remove("NODE_COMPILE_CACHE")
-        .output()
-        .context("probe Node.js version")?;
+        .current_dir(resolved.parent().context("Node.js has no parent")?);
+    crate::exec::sanitize_managed_node(&mut command, &[]);
+    let output = command.output().context("probe Node.js version")?;
     ensure!(
         output.status.success() && node_version_ok(std::str::from_utf8(&output.stdout)?),
         "npm {VERSION} requires Node.js ^20.17.0 or >=22.9.0"

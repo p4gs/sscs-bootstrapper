@@ -62,7 +62,33 @@ pub(crate) fn managed_python_target(bin: &str) -> Option<PathBuf> {
 }
 
 fn interpreter_loader_key(key: &str) -> bool {
-    key.starts_with("PYTHON") || key.starts_with("DYLD_") || key.starts_with("LD_")
+    key.starts_with("DYLD_") || key.starts_with("LD_")
+}
+
+fn node_env_key(key: &str) -> bool {
+    interpreter_loader_key(key)
+        || ["NODE_OPTIONS", "NODE_PATH", "NODE_COMPILE_CACHE"]
+            .iter()
+            .any(|name| key.eq_ignore_ascii_case(name))
+}
+
+/// Keep ordinary npm configuration, but remove injected loader/runtime
+/// settings from both the inherited and explicitly supplied environments.
+pub(crate) fn sanitize_managed_node(command: &mut Command, env: &[(&str, &std::ffi::OsStr)]) {
+    for (key, _) in std::env::vars_os() {
+        if key.to_str().is_some_and(node_env_key) {
+            command.env_remove(key);
+        }
+    }
+    for (key, _) in env {
+        if node_env_key(key) {
+            command.env_remove(key);
+        }
+    }
+}
+
+fn python_env_key(key: &str) -> bool {
+    key.starts_with("PYTHON") || interpreter_loader_key(key)
 }
 pub(crate) fn block_untrusted_tool(bin: &'static str) {
     BLOCKED_TOOLS.with(|tools| tools.borrow_mut().insert(bin));
@@ -219,18 +245,16 @@ fn run_raw(
     };
     cmd.args(args).envs(env.iter().copied());
     if npm.is_some() {
-        cmd.env_remove("NODE_OPTIONS")
-            .env_remove("NODE_PATH")
-            .env_remove("NODE_COMPILE_CACHE");
+        sanitize_managed_node(&mut cmd, env);
     }
     if python.is_some() {
         for (key, _) in std::env::vars_os() {
-            if key.to_str().is_some_and(interpreter_loader_key) {
+            if key.to_str().is_some_and(python_env_key) {
                 cmd.env_remove(key);
             }
         }
         for (key, _) in env {
-            if interpreter_loader_key(key) {
+            if python_env_key(key) {
                 cmd.env_remove(key);
             }
         }
@@ -402,6 +426,32 @@ pub fn git_bytes(args: &[&str], cwd: &Path) -> Result<RawOutput> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn managed_node_keeps_ordinary_configuration_and_removes_loader_settings() {
+        use std::ffi::OsStr;
+        let value = OsStr::new("fixture");
+        let env = [
+            ("NODE_OPTIONS", value),
+            ("NODE_PATH", value),
+            ("NODE_COMPILE_CACHE", value),
+            ("LD_LIBRARY_PATH", value),
+            ("DYLD_LIBRARY_PATH", value),
+            ("npm_config_color", value),
+        ];
+        let mut cmd = Command::new("node");
+        cmd.envs(env);
+        sanitize_managed_node(&mut cmd, &env);
+        for (name, setting) in cmd.get_envs() {
+            if name == "npm_config_color" {
+                assert_eq!(setting, Some(value));
+            } else if env.iter().any(|(key, _)| name == *key) {
+                assert!(setting.is_none(), "{name:?} was retained");
+            }
+        }
+        assert!(node_env_key("node_options"));
+        assert!(!node_env_key("npm_config_color"));
+    }
 
     #[cfg(unix)]
     #[test]
