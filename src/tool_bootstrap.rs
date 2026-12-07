@@ -3,7 +3,11 @@
 
 use crate::{context::Ctx, exec, tool_assets, tool_install, tools};
 use anyhow::{bail, Context as _, Result};
-use std::{collections::BTreeSet, ffi::OsStr, path::PathBuf};
+use std::{
+    collections::BTreeSet,
+    ffi::OsStr,
+    path::{Path, PathBuf},
+};
 
 pub const OPT_OUT_ENV: &str = "SSCSB_NO_AUTO_TOOLS";
 
@@ -86,6 +90,32 @@ fn use_cached(spec: &tools::ToolSpec, root: &std::path::Path, repo: Option<&std:
     }
 }
 
+// Opt-out controls provisioning, not whether a repository can select code
+// that SSCSB will execute. Relative PATH entries are not safe to reuse in
+// child processes that may run with a different working directory.
+fn repository_controlled_path(candidate: &Path, repo: &Path) -> bool {
+    !candidate.is_absolute()
+        || candidate.starts_with(repo)
+        || candidate
+            .parent()
+            .and_then(|dir| dir.canonicalize().ok())
+            .is_none_or(|dir| dir.starts_with(repo))
+        || candidate
+            .canonicalize()
+            .map_or(true, |resolved| resolved.starts_with(repo))
+}
+
+fn guard_external_path(spec: &tools::ToolSpec, repo: &Path) -> bool {
+    if exec::managed_tool(spec.bin).is_none()
+        && exec::find_in_path(spec.bin)
+            .is_some_and(|candidate| repository_controlled_path(&candidate, repo))
+    {
+        exec::block_untrusted_tool(spec.bin);
+        return true;
+    }
+    false
+}
+
 pub fn prepare<'a>(
     ctx: &Ctx,
     opt_out: bool,
@@ -109,9 +139,13 @@ pub fn prepare<'a>(
         .context("cannot resolve repository root")?;
     let mut result = Summary::default();
     if !auto {
-        if let Ok(root) = cache_root(Some(&repo)) {
-            for spec in specs {
-                use_cached(spec, &root, Some(&repo));
+        let root = cache_root(Some(&repo)).ok();
+        for spec in specs {
+            if let Some(root) = &root {
+                use_cached(spec, root, Some(&repo));
+            }
+            if guard_external_path(spec, &repo) {
+                result.failed.push(spec.id);
             }
         }
         return Ok(result);
@@ -149,13 +183,7 @@ pub fn prepare<'a>(
                 }
             }
         }
-        // Never run a version probe on a repository-controlled executable.
-        // This includes an absolute PATH entry (or symlink) into the repo.
-        if exec::find_in_path(spec.bin)
-            .is_some_and(|p| p.canonicalize().map_or(true, |p| p.starts_with(&repo)))
-        {
-            exec::block_untrusted_tool(spec.bin);
-        }
+        guard_external_path(spec, &repo);
         let external = tools::detect(spec);
         if let tools::ToolStatus::Found { version, .. } = external {
             if mode == Mode::MissingOnly || version.as_deref() == Some(spec.pinned_version) {
@@ -248,6 +276,31 @@ pub fn prepare<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn candidate_scope_accepts_stable_external_location_not_repository_or_relative() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let repo = root.join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let external = root.join("installed-tool");
+        let local = repo.join("repo-tool");
+        std::fs::write(&external, "fixture metadata only").unwrap();
+        std::fs::write(&local, "fixture metadata only").unwrap();
+        assert!(!repository_controlled_path(&external, &repo));
+        assert!(repository_controlled_path(&local, &repo));
+        assert!(repository_controlled_path(Path::new("bin/tool"), &repo));
+        assert!(repository_controlled_path(&root.join("missing"), &repo));
+        #[cfg(unix)]
+        {
+            let repo_link = repo.join("link-out");
+            let external_link = root.join("link-in");
+            std::os::unix::fs::symlink(&external, &repo_link).unwrap();
+            std::os::unix::fs::symlink(&local, &external_link).unwrap();
+            assert!(repository_controlled_path(&repo_link, &repo));
+            assert!(repository_controlled_path(&external_link, &repo));
+        }
+    }
 
     #[test]
     fn any_opt_out_wins_and_typos_do_not_enable_downloads() {
