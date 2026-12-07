@@ -3367,8 +3367,8 @@ pub fn verify_template_control(ctx: &Ctx, control: &'static str) -> VerifyResult
     let mut broken = 0;
     let mut unprovable = 0;
     for a in artifacts {
-        let path = ctx.root.join(a.dest);
-        if !path.is_file() {
+        let content = crate::repo_file::read_text(&ctx.root, std::path::Path::new(a.dest));
+        if matches!(content, Ok(None)) {
             let Some(kind) = Consolidated::for_control(control) else {
                 broken += 1;
                 messages.push(format!("{} MISSING — run `sscsb init`", a.dest));
@@ -3408,7 +3408,7 @@ pub fn verify_template_control(ctx: &Ctx, control: &'static str) -> VerifyResult
             continue;
         }
         // A non-UTF-8 blob at a template destination is not the artifact.
-        let Ok(content) = std::fs::read_to_string(&path) else {
+        let Ok(Some(content)) = content else {
             broken += 1;
             messages.push(format!(
                 "{} is unreadable as text — this is not the installed artifact",
@@ -3599,6 +3599,23 @@ mod tests {
         crate::init::bootstrap(root).expect("bootstrap");
         let ctx = Ctx::discover(root).expect("discover");
         (dir, ctx)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_template_control_rejects_a_linked_artifact_destination() {
+        let (dir, ctx) = repo();
+        let artifact = artifacts_for("pr-template")[0].dest;
+        let output = dir.path().join(artifact);
+        let adjacent = output.with_extension("fixture");
+        std::fs::rename(&output, &adjacent).unwrap();
+        std::os::unix::fs::symlink(&adjacent, &output).unwrap();
+        let verdict = verify_template_control(&ctx, "pr-template");
+        assert_eq!(verdict.outcome, Outcome::Fail);
+        assert!(verdict
+            .messages
+            .iter()
+            .any(|m| m.contains("unreadable as text")));
     }
 
     fn rendered_workflows() -> Vec<(&'static str, String)> {

@@ -973,7 +973,10 @@ pub fn branch_of_ref(r: &str) -> Option<&str> {
     r.strip_prefix("refs/heads/")
 }
 
-const ZERO_SHA_PREFIX: &str = "0000000";
+/// Git's null object ID marks a deleted or newly created ref.
+fn is_null_push_oid(value: &str) -> bool {
+    matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte == b'0')
+}
 
 pub fn hook_pre_push(ctx: &Ctx, push_url: &str, stdin: &str) -> Result<i32> {
     let Some(cfg) = ctx.config.as_ref() else {
@@ -985,7 +988,7 @@ pub fn hook_pre_push(ctx: &Ctx, push_url: &str, stdin: &str) -> Result<i32> {
     let mut gitleaks_exclusions = None;
 
     for u in &updates {
-        if u.local_sha.starts_with(ZERO_SHA_PREFIX) {
+        if is_null_push_oid(&u.local_sha) {
             continue; // deletion
         }
         let branch = branch_of_ref(&u.remote_ref).unwrap_or("");
@@ -1044,11 +1047,11 @@ fn commits_in_range(ctx: &Ctx, u: &RefUpdate) -> Result<Vec<String>> {
     // revision, and `--end-of-options` would swallow them.
     for sha in [&u.local_sha, &u.remote_sha] {
         anyhow::ensure!(
-            sha.starts_with(ZERO_SHA_PREFIX) || exec::is_object_name(sha),
+            exec::is_object_name(sha),
             "refusing to run git with {sha:?}, which is not a git object name"
         );
     }
-    let range_out = if u.remote_sha.starts_with(ZERO_SHA_PREFIX) {
+    let range_out = if is_null_push_oid(&u.remote_sha) {
         // New remote branch: verify commits not already on any remote ref.
         exec::git(&["rev-list", &u.local_sha, "--not", "--remotes"], &ctx.root)?
     } else {
@@ -1351,11 +1354,11 @@ fn outgoing_rev_args(u: &RefUpdate) -> Result<Vec<String>> {
     // follow the revision, and `--end-of-options` would swallow them.
     for sha in [&u.local_sha, &u.remote_sha] {
         anyhow::ensure!(
-            sha.starts_with(ZERO_SHA_PREFIX) || exec::is_object_name(sha),
+            exec::is_object_name(sha),
             "refusing to run git with {sha:?}, which is not a git object name"
         );
     }
-    Ok(if u.remote_sha.starts_with(ZERO_SHA_PREFIX) {
+    Ok(if is_null_push_oid(&u.remote_sha) {
         vec![u.local_sha.clone(), "--not".into(), "--remotes".into()]
     } else {
         vec![format!("{}..{}", u.remote_sha, u.local_sha)]
@@ -1372,7 +1375,7 @@ fn outgoing_rev_args(u: &RefUpdate) -> Result<Vec<String>> {
 /// range reaches a root commit, so the branch genuinely is its own whole
 /// history and there is nothing to exclude.
 fn range_since_commit(ctx: &Ctx, u: &RefUpdate) -> Result<Option<String>> {
-    if !u.remote_sha.starts_with(ZERO_SHA_PREFIX) {
+    if !is_null_push_oid(&u.remote_sha) {
         return Ok(Some(u.remote_sha.clone()));
     }
     let rev_args = outgoing_rev_args(u)?;
@@ -2240,6 +2243,15 @@ ssh_public_key = "ssh-ed25519 AAAAAIKEY agent@example.com"
     // the unit-test boundary too.
 
     const ZERO: &str = "0000000000000000000000000000000000000000";
+
+    #[test]
+    fn pre_push_null_object_requires_the_entire_full_length_oid_to_be_zero() {
+        assert!(is_null_push_oid(&"0".repeat(40)));
+        assert!(is_null_push_oid(&"0".repeat(64)));
+        assert!(!is_null_push_oid("0000000"));
+        assert!(!is_null_push_oid(&format!("{}1", "0".repeat(39))));
+        assert!(!is_null_push_oid(&format!("{}1", "0".repeat(63))));
+    }
 
     /// A repo bootstrapped through the real `sscsb init` path (hooks
     /// installed, config present).
