@@ -38,6 +38,7 @@ pub mod deps;
 pub mod distribution;
 pub mod exec;
 pub mod harden;
+pub mod harden_sfw;
 pub mod hooks;
 mod index_file;
 pub mod init;

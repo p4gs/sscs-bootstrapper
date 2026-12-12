@@ -262,12 +262,18 @@ pub const CONTROLS: &[ControlDef] = &[
     ControlDef {
         id: "socket-firewall-ci",
         phase: 2,
-        name: "Socket Firewall in CI (optional)",
+        name: "Socket Firewall in CI",
         summary: "Committed workflows put each job's first package-manager install behind `sfw`",
-        // Off by default, and that is load-bearing beyond taste: the public
-        // directory's `in_scope` excludes default-off controls, so adding this
-        // control cannot move any other repository's grade.
-        default_enabled: false,
+        // ON by default. It needs no account, key or service: Socket Firewall
+        // Free is a free binary and the evidence is the repository's own
+        // committed YAML — exactly the bar the registry's "secure by default"
+        // rule sets. Turning it on puts it in the public directory's scope for
+        // every repository (`machine::in_scope` is default-on ∪ enabled), which
+        // is why it moved with a METHODOLOGY_VERSION bump. Only a repository
+        // whose CI installs npm/yarn/pnpm/pip/uv/cargo packages outside `sfw`
+        // can lose points: a repository with no such install reports Info,
+        // which is not countable and so moves neither grade nor coverage.
+        default_enabled: true,
         // It runs no tool and makes no network call — the evidence is the
         // repository's own committed YAML.
         tools: &[],
@@ -1114,13 +1120,13 @@ mod tests {
             "sbom",
             "vuln-scan",
             "compliance-map",
+            "socket-firewall-ci",
         ] {
             assert!(control(id).unwrap().default_enabled, "{id} must default on");
         }
         for id in [
             "grype",
             "socket-firewall",
-            "socket-firewall-ci",
             "witness",
             "sighthound",
             "wait-for-secrets",

@@ -61,6 +61,17 @@ const ID: &str = "socket-firewall-ci";
 /// The prefix that puts an acquisition behind the firewall.
 const SFW: &str = "sfw";
 
+/// The gate workflow `sscsb init` installs for this control. It runs
+/// `sscsb verify socket-firewall-ci` on every pull request.
+pub const GATE_PATH: &str = ".github/workflows/sscsb-sfw-gate.yml";
+
+/// The check-run name the gate's one job reports under, and the context
+/// `sscsb harden socket-firewall-ci` makes a required status check. GitHub
+/// matches a required check by this name (and, when pinned, by the app that
+/// reported it) — any job in any workflow with this name would satisfy it,
+/// which is why the verifier fails a same-named job outside [`GATE_PATH`].
+pub const GATE_CHECK: &str = "sscsb socket-firewall-ci gate";
+
 /// Which Socket Firewall tier can proxy an ecosystem — the core
 /// false-positive defence. See the module docs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -287,6 +298,7 @@ fn scan_job(
     unit: &str,
     out: &mut Vec<Acquisition>,
     notes: &mut Vec<String>,
+    gaps: &mut Vec<String>,
 ) {
     let job_off = continues_on_error(job);
     let steps = job["steps"].as_vec().cloned().unwrap_or_default();
@@ -303,7 +315,7 @@ fn scan_job(
         if let Some(run) = step["run"].as_str() {
             let shell = effective_shell(doc, job, step);
             if !is_posix_shell(shell) {
-                notes.push(format!(
+                gaps.push(format!(
                     "{unit} {label}: `shell: {}` is not a POSIX shell — its body was not \
                      tokenised and was not examined",
                     shell.unwrap_or("")
@@ -324,7 +336,7 @@ fn scan_job(
             continue;
         };
         match composite_steps(ctx, path) {
-            Err(why) => notes.push(format!("{unit} {label}: {why}")),
+            Err(why) => gaps.push(format!("{unit} {label}: {why}")),
             Ok((rel, inner)) => {
                 for (i, inner_step) in inner.iter().enumerate() {
                     if constant_false(&inner_step["if"]).is_some() {
@@ -340,7 +352,7 @@ fn scan_job(
                         .map(str::trim)
                         .filter(|s| !s.is_empty());
                     if !is_posix_shell(shell) {
-                        notes.push(format!(
+                        gaps.push(format!(
                             "{unit} {label} → {rel} {}: `shell: {}` is not a POSIX shell — its \
                              body was not examined",
                             step_label(i, inner_step),
@@ -358,7 +370,7 @@ fn scan_job(
                     .iter()
                     .any(|s| s["uses"].as_str().is_some_and(|u| u.starts_with("./")))
                 {
-                    notes.push(format!(
+                    gaps.push(format!(
                         "{unit} {label} → {rel} itself uses another local action — composites are \
                          spliced one level deep, so that one was not examined"
                     ));
@@ -368,15 +380,51 @@ fn scan_job(
     }
 }
 
+/// What one walk over the committed workflows found.
+struct Audit {
+    acquisitions: Vec<Acquisition>,
+    /// Context that changes no verdict: a job that never runs, a workflow
+    /// only a human can start, when a judged job fires.
+    notes: Vec<String>,
+    /// Content that COULD have held an acquisition and was not read — an
+    /// unparseable workflow, a non-POSIX `run:` body, a local action that
+    /// could not be resolved. With no acquisition found, these are the
+    /// difference between "nothing to require" and "nothing was read".
+    gaps: Vec<String>,
+    /// Jobs outside the gate workflow whose check-run name is the gate's own
+    /// — see [`GATE_CHECK`].
+    impostors: Vec<String>,
+    /// Whether [`GATE_PATH`] is committed at HEAD.
+    gate_committed: bool,
+}
+
+/// The check-run name a job reports under: its `name:` when that is a plain
+/// string, otherwise its id. An expression in `name:` is rendered by the
+/// runner and cannot be known from the file, so it names nothing here.
+fn job_check_name<'a>(job_id: &'a str, job: &'a Yaml) -> Option<&'a str> {
+    match &job["name"] {
+        Yaml::String(n) if n.contains("${{") => None,
+        Yaml::String(n) => Some(n.trim()),
+        _ => Some(job_id),
+    }
+}
+
 /// Walk every committed workflow and collect the acquisitions plus every
 /// reason something was not examined.
-fn audit(ctx: &Ctx) -> (Vec<Acquisition>, Vec<String>) {
+fn audit(ctx: &Ctx) -> Audit {
     let set = committed_workflows(ctx);
-    let mut notes = set.notes;
+    // A committed workflow that could not be read or parsed is a gap; a note
+    // that the working tree differs, or that uncommitted files exist, is not
+    // — only HEAD is evidence, and HEAD was read.
+    let (mut gaps, mut notes): (Vec<String>, Vec<String>) = set
+        .notes
+        .into_iter()
+        .partition(|n| n.contains("was not examined") && !n.starts_with("uncommitted"));
+    let mut impostors = Vec::new();
     let mut out = Vec::new();
     for wf in &set.files {
         if let ShapeVerdict::Broken(why) = check_workflow(&wf.rel, &wf.content) {
-            notes.push(format!(
+            gaps.push(format!(
                 "{why} — GitHub would not run it, so it was not examined"
             ));
             continue;
@@ -401,6 +449,12 @@ fn audit(ctx: &Ctx) -> (Vec<Acquisition>, Vec<String>) {
             for (id, job) in jobs {
                 let job_id = id.as_str().unwrap_or("<non-string job id>");
                 let unit = format!("{} job `{job_id}`", wf.rel);
+                // Checked before the trigger and `if:` filters below would
+                // skip the job: an impostor does not have to run on the same
+                // event, or at all, to be a problem worth naming.
+                if wf.rel != GATE_PATH && job_check_name(job_id, job) == Some(GATE_CHECK) {
+                    impostors.push(unit.clone());
+                }
                 if let Some(v) = constant_false(&job["if"]) {
                     notes.push(format!(
                         "{unit}: `if: {v}` is constant-false — the job never runs, so it was not \
@@ -409,14 +463,20 @@ fn audit(ctx: &Ctx) -> (Vec<Acquisition>, Vec<String>) {
                     continue;
                 }
                 let before = out.len();
-                scan_job(ctx, doc, job, &unit, &mut out, &mut notes);
+                scan_job(ctx, doc, job, &unit, &mut out, &mut notes, &mut gaps);
                 if out.len() > before {
                     notes.push(format!("{unit} fires on {fires}"));
                 }
             }
         }
     }
-    (out, notes)
+    Audit {
+        acquisitions: out,
+        notes,
+        gaps,
+        impostors,
+        gate_committed: set.files.iter().any(|f| f.rel == GATE_PATH),
+    }
 }
 
 /// The first acquisition of each (unit, ecosystem) pair, in discovery order —
@@ -450,9 +510,35 @@ pub fn verify_socket_firewall_ci(ctx: &Ctx) -> VerifyResult {
         }
     }
 
-    let (acquisitions, notes) = audit(ctx);
+    let Audit {
+        acquisitions,
+        mut notes,
+        gaps,
+        impostors,
+        gate_committed,
+    } = audit(ctx);
+    // The verdict is about what is committed today; the gate is what stops a
+    // pull request changing it tomorrow. Its absence moves no score.
+    if !gate_committed {
+        notes.push(format!(
+            "{GATE_PATH} is not committed, so nothing stops a pull request adding an install \
+             outside `{SFW}` — `sscsb init` writes it, and `sscsb harden socket-firewall-ci` \
+             makes it a required check"
+        ));
+    }
     let firsts = firsts(&acquisitions);
     let mut messages: Vec<String> = Vec::new();
+
+    // A job anywhere else that reports under the gate's check name could
+    // satisfy a required status check that `sscsb harden socket-firewall-ci`
+    // pins to that name — passing it without ever running the verifier.
+    for unit in &impostors {
+        messages.push(format!(
+            "[error] {unit} reports its check as `{GATE_CHECK}` — the required check that \
+             `sscsb harden socket-firewall-ci` installs is satisfied by any job of that name, so \
+             only {GATE_PATH} may use it; rename this job"
+        ));
+    }
 
     let findings: Vec<&&Acquisition> = firsts
         .iter()
@@ -499,16 +585,42 @@ pub fn verify_socket_firewall_ci(ctx: &Ctx) -> VerifyResult {
              judged — the first one in each decides"
         ));
     }
+    let had_gaps = !gaps.is_empty();
+    messages.extend(gaps.into_iter().map(|n| format!("[note] {n}")));
     messages.extend(notes.into_iter().map(|n| format!("[note] {n}")));
 
-    if acquisitions.is_empty() {
+    if !impostors.is_empty() {
         messages.insert(
             0,
-            "no package-manager acquisition was found in any committed workflow — nothing was \
-             verified, so this is not a pass"
+            format!(
+                "{} job(s) outside {GATE_PATH} report under the gate's check name",
+                impostors.len()
+            ),
+        );
+        return VerifyResult::new(ID, Outcome::Fail, messages);
+    }
+    if acquisitions.is_empty() {
+        if had_gaps {
+            messages.insert(
+                0,
+                "no package-manager acquisition was found, but some committed workflow content \
+                 could not be read — nothing was verified, so this is not a pass"
+                    .to_string(),
+            );
+            return VerifyResult::degraded(ID, "no-inventory", messages);
+        }
+        // Every committed workflow was read and none installs a package: the
+        // control has nothing to require. That is not a pass either (nothing
+        // was proven), but it is no gap in evidence — Info, which neither
+        // grade nor coverage counts, so a default-on control costs a
+        // repository without package installs in CI nothing.
+        messages.insert(
+            0,
+            "every committed workflow was read and none acquires packages from a package \
+             manager — there is nothing here for this control to require"
                 .to_string(),
         );
-        return VerifyResult::degraded(ID, "no-inventory", messages);
+        return VerifyResult::new(ID, Outcome::Info, messages);
     }
     if firsts.iter().all(|a| a.tier != Tier::Free) {
         messages.insert(
@@ -636,13 +748,13 @@ mod tests {
     /// ISC: nothing acquired is NOT a pass. Nothing was verified, and the
     /// reason is machine-readable.
     #[test]
-    fn a_workflow_with_no_acquisition_at_all_degrades_no_inventory() {
+    fn a_workflow_with_no_acquisition_at_all_is_info_not_degraded() {
         let r = verdict(&[(
             ".github/workflows/ci.yml",
             &wf(&run_step("say", "echo hello")),
         )]);
-        assert_eq!(r.outcome, Outcome::Degraded, "{}", joined(&r));
-        assert_eq!(r.degraded_reason, Some("no-inventory"));
+        assert_eq!(r.outcome, Outcome::Info, "{}", joined(&r));
+        assert_eq!(r.degraded_reason, None);
     }
 
     /// ISC: failing a maintainer for an ecosystem Socket Firewall Free cannot
@@ -695,11 +807,11 @@ mod tests {
             let r = verdict(&[(".github/workflows/ci.yml", &wf(&steps))]);
             assert_eq!(
                 r.outcome,
-                Outcome::Degraded,
+                Outcome::Info,
                 "mentioned, not run: {body} → {}",
                 joined(&r)
             );
-            assert_eq!(r.degraded_reason, Some("no-inventory"), "{body}");
+            assert_eq!(r.degraded_reason, None, "{body}");
         }
     }
 
@@ -761,13 +873,15 @@ mod tests {
             // `sfw` with nothing after it wraps nothing.
             "sfw",
             "sfw --verbose",
-            // A leading redirection names no program at all.
-            "> out.txt",
+            // A leading redirection names no program at all. (Quoted: a bare
+            // `>` would start a YAML folded scalar and fail to parse, which
+            // is a gap rather than "nothing to require".)
+            "'> out.txt'",
         ] {
             let r = verdict(&[(".github/workflows/ci.yml", &wf(&run_step("s", body)))]);
             assert_eq!(
                 r.outcome,
-                Outcome::Degraded,
+                Outcome::Info,
                 "{body} acquires nothing: {}",
                 joined(&r)
             );
@@ -818,8 +932,8 @@ mod tests {
     fn marketplace_actions_and_runless_steps_acquire_nothing() {
         let steps = "      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0\n      - name: bare\n        env:\n          X: '1'\n";
         let r = verdict(&[(".github/workflows/ci.yml", &wf(steps))]);
-        assert_eq!(r.outcome, Outcome::Degraded, "{}", joined(&r));
-        assert_eq!(r.degraded_reason, Some("no-inventory"));
+        assert_eq!(r.outcome, Outcome::Info, "{}", joined(&r));
+        assert_eq!(r.degraded_reason, None);
     }
 
     // ───────────────── what is not examined, and says so ────────────────────
@@ -829,8 +943,8 @@ mod tests {
     fn a_workflow_dispatch_only_workflow_is_not_examined() {
         let text = "name: T\non:\n  workflow_dispatch:\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: cargo build\n";
         let r = verdict(&[(".github/workflows/manual.yml", text)]);
-        assert_eq!(r.outcome, Outcome::Degraded, "{}", joined(&r));
-        assert_eq!(r.degraded_reason, Some("no-inventory"));
+        assert_eq!(r.outcome, Outcome::Info, "{}", joined(&r));
+        assert_eq!(r.degraded_reason, None);
         assert!(
             joined(&r).contains("no automatic trigger"),
             "{}",
@@ -857,12 +971,12 @@ mod tests {
     fn a_constant_false_job_or_step_acquires_nothing() {
         let job_off = "name: T\non: push\njobs:\n  build:\n    if: false\n    runs-on: ubuntu-latest\n    steps:\n      - run: cargo build\n";
         let r = verdict(&[(".github/workflows/ci.yml", job_off)]);
-        assert_eq!(r.outcome, Outcome::Degraded, "{}", joined(&r));
+        assert_eq!(r.outcome, Outcome::Info, "{}", joined(&r));
         assert!(joined(&r).contains("constant-false"), "{}", joined(&r));
 
         let step_off = "name: T\non: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - if: ${{ false }}\n        run: cargo build\n";
         let r = verdict(&[(".github/workflows/ci.yml", step_off)]);
-        assert_eq!(r.outcome, Outcome::Degraded, "{}", joined(&r));
+        assert_eq!(r.outcome, Outcome::Info, "{}", joined(&r));
     }
 
     /// ISC: the tokeniser has no opinion about a body the runner hands to
@@ -946,8 +1060,8 @@ mod tests {
                 &wf(&run_step("s", "echo hello")),
             ),
         ]);
-        assert_eq!(r.outcome, Outcome::Degraded, "{}", joined(&r));
-        assert_eq!(r.degraded_reason, Some("no-inventory"));
+        assert_eq!(r.outcome, Outcome::Info, "{}", joined(&r));
+        assert_eq!(r.degraded_reason, None);
     }
 
     /// ISC: a `uses: ./…` that is not a committed composite is a note, not a
@@ -1058,9 +1172,9 @@ mod tests {
     }
 
     /// M: `machine.rs` asserts every verify row's `artifacts` equals
-    /// `workflows::artifacts_for(id)`, which is empty for this control. Setting
-    /// `evidence` here would turn an unrelated test red, so the proving files
-    /// are named in the messages instead.
+    /// `workflows::artifacts_for(id)`, which for this control is the gate
+    /// workflow only. The gate is not what the verdict rests on, so `evidence`
+    /// stays empty and the proving files are named in the messages instead.
     #[test]
     fn the_control_never_populates_evidence() {
         let r = verdict(&[(
@@ -1068,7 +1182,11 @@ mod tests {
             &wf(&run_step("s", "cargo build")),
         )]);
         assert!(r.evidence.is_empty());
-        assert!(crate::workflows::artifacts_for(ID).is_empty());
+        let owned: Vec<&str> = crate::workflows::artifacts_for(ID)
+            .iter()
+            .map(|a| a.dest)
+            .collect();
+        assert_eq!(owned, vec![GATE_PATH]);
         assert!(joined(&r).contains(".github/workflows/ci.yml"));
     }
 
@@ -1084,6 +1202,108 @@ mod tests {
         assert!(
             !production.contains("find_in_path"),
             "this control must not read PATH — that is `socket-firewall`'s question"
+        );
+    }
+
+    // ───────────────────── the gate's check name ───────────────────────────
+
+    fn gate_job(path_job_name: &str) -> String {
+        format!(
+            "name: G\non: pull_request\npermissions:\n  contents: read\njobs:\n  gate:\n    \
+             name: {path_job_name}\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n"
+        )
+    }
+
+    /// ISC: a required status check matches by name, so a job elsewhere that
+    /// reports as the gate would satisfy it without running the verifier.
+    #[test]
+    fn a_job_outside_the_gate_named_as_the_gate_fails() {
+        let r = verdict(&[(".github/workflows/fake.yml", &gate_job(GATE_CHECK))]);
+        assert_eq!(r.outcome, Outcome::Fail, "{}", joined(&r));
+        assert!(
+            errors(&r).iter().any(|m| m.contains("fake.yml")),
+            "{}",
+            joined(&r)
+        );
+    }
+
+    /// ISC: a job with no `name:` reports under its id; an id that equals the
+    /// check name is the same impostor.
+    #[test]
+    fn a_job_id_equal_to_the_check_name_is_an_impostor_too() {
+        let text = format!(
+            "name: G\non: push\njobs:\n  {GATE_CHECK:?}:\n    runs-on: ubuntu-latest\n    \
+             steps:\n      - run: echo ok\n"
+        );
+        let r = verdict(&[(".github/workflows/fake.yml", &text)]);
+        assert_eq!(r.outcome, Outcome::Fail, "{}", joined(&r));
+    }
+
+    /// ISC: the gate itself, at its own path, is not an impostor — and a
+    /// repository whose only workflow is the gate has nothing to require.
+    #[test]
+    fn the_gate_at_its_own_path_is_not_an_impostor() {
+        let r = verdict(&[(GATE_PATH, &gate_job(GATE_CHECK))]);
+        assert_eq!(r.outcome, Outcome::Info, "{}", joined(&r));
+        assert!(errors(&r).is_empty(), "{}", joined(&r));
+    }
+
+    /// ISC: an expression in `name:` is rendered by the runner and cannot be
+    /// matched from the file — neither flagged nor trusted.
+    #[test]
+    fn an_expression_job_name_is_not_judged() {
+        let r = verdict(&[(".github/workflows/m.yml", &gate_job("${{ matrix.os }}"))]);
+        assert!(errors(&r).is_empty(), "{}", joined(&r));
+    }
+
+    /// ISC: "nothing found" only means "nothing to require" when everything
+    /// was read. A workflow that could not be parsed keeps the result
+    /// Degraded, so an unreadable file cannot pass as an empty one.
+    #[test]
+    fn no_acquisition_with_an_unreadable_workflow_stays_degraded() {
+        let r = verdict(&[
+            (".github/workflows/ok.yml", &wf(&run_step("s", "echo hi"))),
+            (".github/workflows/bad.yml", "jobs: [unclosed\n"),
+        ]);
+        assert_eq!(r.outcome, Outcome::Degraded, "{}", joined(&r));
+        assert_eq!(r.degraded_reason, Some("no-inventory"));
+    }
+
+    // ───────────────────── sscsb's own templates ────────────────────────────
+
+    /// ISC: a template sscsb installs must not be the first thing this control
+    /// fails, now that the control is on by default. Every workflow and
+    /// composite-action template is committed together, rendered, and judged.
+    #[test]
+    fn every_installed_template_passes_socket_firewall_ci() {
+        let templates = crate::workflows::ARTIFACTS
+            .iter()
+            .map(|a| (a.dest, a.content))
+            .chain(
+                crate::distribution::DIST_ARTIFACTS
+                    .iter()
+                    .map(|a| (a.dest, a.content)),
+            );
+        let rendered: Vec<(String, String)> = templates
+            .filter(|(dest, _)| dest.starts_with(".github/"))
+            .map(|(dest, content)| {
+                (
+                    dest.to_string(),
+                    crate::workflows::render_with_ids(content, "acme/widget", "main", None),
+                )
+            })
+            .collect();
+        let files: Vec<(&str, &str)> = rendered
+            .iter()
+            .map(|(d, c)| (d.as_str(), c.as_str()))
+            .collect();
+        let r = verdict(&files);
+        assert!(errors(&r).is_empty(), "{}", joined(&r));
+        assert!(
+            matches!(r.outcome, Outcome::Pass | Outcome::Info),
+            "{:?}: {}",
+            r.outcome,
+            joined(&r)
         );
     }
 }

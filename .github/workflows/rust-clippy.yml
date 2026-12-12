@@ -41,10 +41,14 @@ jobs:
           components: clippy
           override: true
 
+      - name: Install Socket Firewall Free
+        uses: SocketDev/action@9ba0dc64cc8718a5e775c1cbcad779f4788bf6a6 # v1.4.0
+        with:
+          mode: firewall-free
       - name: Install SARIF converters
         run: |
-          cargo install --locked clippy-sarif --version 0.8.0
-          cargo install --locked sarif-fmt --version 0.8.0
+          sfw cargo install --locked clippy-sarif --version 0.8.0
+          sfw cargo install --locked sarif-fmt --version 0.8.0
 
       - name: Run rust-clippy
         run:
