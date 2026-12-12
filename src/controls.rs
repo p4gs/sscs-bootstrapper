@@ -728,6 +728,10 @@ pub const DEGRADED_REASONS: &[&str] = &[
     // The credential in hand cannot read the surface (a 404 from an endpoint
     // that needs a scope this token lacks). Nothing was verified.
     "no-access",
+    // The control read everything and found gaps it reports without failing:
+    // a newly covered surface (Terraform pins in `dependency-pinning`), so a
+    // repository that passed before does not fail on upgrade.
+    "advisory",
 ];
 
 impl VerifyResult {
@@ -858,7 +862,7 @@ mod tests {
         assert!(d.evidence.is_empty());
         let n = VerifyResult::new("sbom", Outcome::Degraded, vec![]);
         assert_eq!(n.degraded_reason, None);
-        assert_eq!(DEGRADED_REASONS.len(), 6);
+        assert_eq!(DEGRADED_REASONS.len(), 7);
         assert!(DEGRADED_REASONS
             .iter()
             .all(|r| r.is_ascii() && !r.contains(' ')));

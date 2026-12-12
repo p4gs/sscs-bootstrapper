@@ -48,6 +48,7 @@ mod npm_bootstrap;
 pub mod observability;
 pub mod openssf;
 pub mod pinning;
+mod pinning_terraform;
 pub mod platform;
 pub mod provenance;
 mod python_bootstrap;
