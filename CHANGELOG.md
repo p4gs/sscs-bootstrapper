@@ -40,8 +40,21 @@ versions.
 - The tool-pin proposer holds a candidate whose release tag is not on the
   upstream default branch, or cannot be traced there, and reports whether the
   upstream release is immutable.
+- `sscsb verify harden-runner` reads every job that names an `environment:`.
+  One that runs Harden-Runner in `audit` mode, or in `block` mode with no
+  `allowed-endpoints`, makes the control `Degraded`
+  (`degraded_reason = advisory`), never `Fail`. See
+  [Phase 3](docs/phase-3.md#block-mode-for-jobs-that-hold-release-credentials).
 
 ### Changed
+
+- The `release` and `publish` jobs in `release.yml` and the `publish` jobs in
+  `publish-crates.yml`, `publish-npm.yml` and `publish-pypi.yml` run
+  Harden-Runner in `block` mode, with each allowlist in a `sscsb:customize`
+  region. Every template now pins Harden-Runner v2.24.0
+  (`a0aec960f8e7f7f2a0335a089fb53d28a4bedeab`), which stays in `block` mode
+  when it cannot resolve the cache host. Existing installs keep their files;
+  copy the new blocks in, or delete the files and run `sscsb init`.
 
 - The release and publish jobs in `release.yml` now run in the `release`
   environment. Set its deployment rule to the `v*` tags before upgrading, and

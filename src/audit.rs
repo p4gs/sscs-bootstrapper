@@ -1095,6 +1095,69 @@ pub fn harden_runner_status(content: &str) -> Result<Vec<(String, HardenRunner)>
     Ok(docs.iter().flat_map(harden_runner_jobs).collect())
 }
 
+/// How Harden-Runner is set for one job that runs in a deployment environment.
+///
+/// A job with `environment:` can read that environment's secrets, and the
+/// release environment is where sscsb puts the signing identity and the
+/// publish credentials. Those are the jobs where `egress-policy: audit` (which
+/// records an exfiltrating connection but lets it through) is not enough.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvironmentEgress {
+    pub job: String,
+    pub environment: String,
+    /// The policy the job's harden-runner step runs with. Harden-Runner's own
+    /// default is `block`, so a step with no `egress-policy` input reads as
+    /// `block`. `None` when the job does not start with harden-runner, which
+    /// [`harden_runner_status`] already reports.
+    pub policy: Option<String>,
+    /// How many `allowed-endpoints` entries the step lists.
+    pub allowed_endpoints: usize,
+}
+
+/// [`EnvironmentEgress`] for every job in a workflow file that names an
+/// `environment:`, across every YAML document in it. Jobs without an
+/// environment are not listed.
+pub fn environment_egress(content: &str) -> Result<Vec<EnvironmentEgress>> {
+    let docs = parse_workflow_yaml(content).context("parsing workflow YAML")?;
+    let mut out = Vec::new();
+    for doc in &docs {
+        for (name, job) in jobs(doc) {
+            let env = &job["environment"];
+            let environment = match env.as_str() {
+                Some(e) => e.to_string(),
+                None => match env["name"].as_str() {
+                    Some(e) => e.to_string(),
+                    None if env.is_badvalue() || env.is_null() => continue,
+                    None => "(expression)".to_string(),
+                },
+            };
+            let mut policy = None;
+            let mut allowed_endpoints = 0;
+            if harden_runner_of(job) == HardenRunner::Present {
+                let with = &steps(job)[0]["with"];
+                policy = Some(
+                    with["egress-policy"]
+                        .as_str()
+                        .unwrap_or("block")
+                        .trim()
+                        .to_ascii_lowercase(),
+                );
+                allowed_endpoints = with["allowed-endpoints"]
+                    .as_str()
+                    .map(|e| e.split_whitespace().count())
+                    .unwrap_or(0);
+            }
+            out.push(EnvironmentEgress {
+                job: name.to_string(),
+                environment,
+                policy,
+                allowed_endpoints,
+            });
+        }
+    }
+    Ok(out)
+}
+
 fn audit_harden_runner(file: &str, doc: &Yaml, findings: &mut Vec<Finding>) {
     for (name, status) in harden_runner_jobs(doc) {
         if status == HardenRunner::Absent {
@@ -1742,7 +1805,7 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: step-security/harden-runner@bf7454d06d71f1098171f2acdf0cd4708d7b5920
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab
         with:
           egress-policy: audit
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
@@ -2773,7 +2836,7 @@ esac
             let wf = format!(
                 "on: push\npermissions:\n  contents: read\njobs:\n  b:\n    \
                  runs-on: ubuntu-latest\n    steps:\n      \
-                 - uses: step-security/harden-runner@bf7454d06d71f1098171f2acdf0cd4708d7b5920\n      \
+                 - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab\n      \
                  - uses: {fork}@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0\n"
             );
             let f = audit_workflow("w.yml", &wf, true).unwrap();
@@ -2787,7 +2850,7 @@ esac
         // Setting it still silences the check, whoever publishes the action.
         let wf = "on: push\npermissions:\n  contents: read\njobs:\n  b:\n    \
                   runs-on: ubuntu-latest\n    steps:\n      \
-                  - uses: step-security/harden-runner@bf7454d06d71f1098171f2acdf0cd4708d7b5920\n      \
+                  - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab\n      \
                   - uses: myorg/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0\n        \
                   with:\n          persist-credentials: false\n";
         let f = audit_workflow("w.yml", wf, true).unwrap();
@@ -2797,7 +2860,7 @@ esac
         // a checkout — this rule must not invent findings.
         let wf = "on: push\npermissions:\n  contents: read\njobs:\n  b:\n    \
                   runs-on: ubuntu-latest\n    steps:\n      \
-                  - uses: step-security/harden-runner@bf7454d06d71f1098171f2acdf0cd4708d7b5920\n      \
+                  - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab\n      \
                   - uses: myorg/checkout-secrets-to-disk@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0\n";
         let f = audit_workflow("w.yml", wf, true).unwrap();
         assert!(f.is_empty(), "not a checkout action: {f:?}");
@@ -2809,7 +2872,7 @@ esac
     fn the_checkout_matcher_needs_a_repository_not_just_a_word() {
         let wf = "on: push\npermissions:\n  contents: read\njobs:\n  b:\n    \
                   runs-on: ubuntu-latest\n    steps:\n      \
-                  - uses: step-security/harden-runner@bf7454d06d71f1098171f2acdf0cd4708d7b5920\n      \
+                  - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab\n      \
                   - uses: checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0\n";
         let f = audit_workflow("w.yml", wf, true).unwrap();
         assert!(

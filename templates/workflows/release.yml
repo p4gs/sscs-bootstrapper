@@ -65,8 +65,10 @@
 #
 # The `sscsb:customize-*` regions are the ONLY repository-specific parts: the
 # branches a release tag may sit on, the build job (what gets built, on what),
-# the tarball count it yields, and any extra non-tarball asset this repository
-# ships in its release.
+# the tarball count it yields, any extra non-tarball asset this repository
+# ships in its release, and the hosts the `release` and `publish` jobs may
+# reach (both run Harden-Runner in block mode, because they hold the signing
+# identity and the release-writing token).
 # Everything else is shared verbatim between the template sscsb ships and
 # sscsb's own release pipeline — a test in the sscsb repository holds the two
 # in byte parity.
@@ -106,7 +108,7 @@ jobs:
       # sscsb:customize-end release-branches
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@bf7454d06d71f1098171f2acdf0cd4708d7b5920 # v2.20.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
       - name: Checkout
@@ -199,7 +201,7 @@ jobs:
       contents: read
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@bf7454d06d71f1098171f2acdf0cd4708d7b5920 # v2.20.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
       - name: Checkout
@@ -240,9 +242,34 @@ jobs:
       count: ${{ steps.set.outputs.count }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@bf7454d06d71f1098171f2acdf0cd4708d7b5920 # v2.20.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          # Block mode: this job holds a release credential, so its runner may
+          # reach only the hosts this job's own steps need, listed below.
+          # Anything else that runs here, a dependency's install or build
+          # script included, is refused. GitHub's runner endpoints
+          # (*.actions.githubusercontent.com and the artifact store) belong to
+          # the runner and are not listed. If a step fails because a host it
+          # needs is missing, add that host inside the region rather than going
+          # back to audit. The free Harden-Runner tier enforces this only on
+          # public repositories using GitHub-hosted runners.
+          egress-policy: block
+          # sscsb:customize-begin release-egress — the hosts for
+          # checkout, artifacts, the attestation store, the cosign and syft
+          # downloads, and Sigstore (public-good, plus GitHub's own instance for
+          # private repositories).
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
+            objects.githubusercontent.com:443
+            release-assets.githubusercontent.com:443
+            raw.githubusercontent.com:443
+            fulcio.sigstore.dev:443
+            rekor.sigstore.dev:443
+            tuf-repo-cdn.sigstore.dev:443
+            fulcio.githubapp.com:443
+            timestamp.githubapp.com:443
+          # sscsb:customize-end release-egress
       - name: Checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
@@ -423,7 +450,7 @@ jobs:
       actions: read
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@bf7454d06d71f1098171f2acdf0cd4708d7b5920 # v2.20.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
       - name: Confirm GitHub resolved the approved builder for this attempt
@@ -482,9 +509,27 @@ jobs:
       EXPECTED_TARBALLS: ${{ needs.release.outputs.count }}
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@bf7454d06d71f1098171f2acdf0cd4708d7b5920 # v2.20.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          # Block mode: this job holds a release credential, so its runner may
+          # reach only the hosts this job's own steps need, listed below.
+          # Anything else that runs here, a dependency's install or build
+          # script included, is refused. GitHub's runner endpoints
+          # (*.actions.githubusercontent.com and the artifact store) belong to
+          # the runner and are not listed. If a step fails because a host it
+          # needs is missing, add that host inside the region rather than going
+          # back to audit. The free Harden-Runner tier enforces this only on
+          # public repositories using GitHub-hosted runners.
+          egress-policy: block
+          # sscsb:customize-begin publish-egress — the hosts for
+          # the GitHub API, release uploads and release downloads.
+          allowed-endpoints: >
+            api.github.com:443
+            uploads.github.com:443
+            github.com:443
+            objects.githubusercontent.com:443
+            release-assets.githubusercontent.com:443
+          # sscsb:customize-end publish-egress
       # Re-run guard, decided ONCE: an already-PUBLISHED (immutable) release
       # cannot be modified, so a re-run of a published tag must be a clean
       # no-op — not a failed upload, and not a second publish. Every later

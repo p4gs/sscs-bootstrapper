@@ -379,7 +379,13 @@ pub const CONTROLS: &[ControlDef] = &[
         // against an `allowed-endpoints` allowlist that sscsb cannot synthesise —
         // a generated `block` with no allowlist breaks the first `actions/checkout`
         // in every workflow. Offering that from a config key is a trap, so egress
-        // policy stays a per-repo decision made in the workflow file.
+        // policy stays a per-repo decision made in the workflow file. The
+        // templates make that decision for the jobs that run in the release
+        // environment (release.yml's `release` and `publish`, and the three
+        // publish-* workflows): those ship `block` with an `allowed-endpoints`
+        // list inside a `sscsb:customize` region, because sscsb wrote every
+        // step in them and knows the hosts. verify reports any job with an
+        // `environment:` that is still on audit as a Degraded "advisory".
         default_options: &[],
     },
     ControlDef {
@@ -729,7 +735,8 @@ pub const DEGRADED_REASONS: &[&str] = &[
     // that needs a scope this token lacks). Nothing was verified.
     "no-access",
     // The control read everything and found gaps it reports without failing:
-    // a newly covered surface (Terraform pins in `dependency-pinning`), so a
+    // a newly covered surface (Terraform pins in `dependency-pinning`, an
+    // environment-bound job on audit egress in `harden-runner`), so a
     // repository that passed before does not fail on upgrade.
     "advisory",
 ];
