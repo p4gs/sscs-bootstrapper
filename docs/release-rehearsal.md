@@ -17,7 +17,9 @@ unpublished test artifacts, not as production release assets.
 
 - Merge the reviewed candidate; confirm locked CI and applicable security checks
   on the exact revision. Check that the Cargo package/lock and changelog name the
-  intended version.
+  intended version. The release workflow's `tag-check` job repeats this on the
+  tag push and stops the release if the tag is lightweight, has moved, is not on
+  the default branch, or names a version the changelog or `Cargo.toml` does not.
 - Rehearse all three packages against that revision. Check that every native
   smoke run and the checksum job passed. Do not reuse test artifacts as uploads.
 - Where available, exercise signing, attestations and the deploy gate in an

@@ -27,6 +27,10 @@ struct Release {
     /// is held, because its age cannot be shown.
     #[serde(default)]
     published_at: Option<String>,
+    /// GitHub's immutable-release flag: once published, the release's assets
+    /// and tag can no longer change. Absent on older API responses.
+    #[serde(default)]
+    immutable: Option<bool>,
     assets: Vec<ReleaseAsset>,
 }
 
@@ -67,6 +71,12 @@ struct Proposal {
     release_api: Option<String>,
     checksum_manifest: Option<String>,
     checksum_manifest_sha256: Option<String>,
+    /// The commit the candidate tag resolves to, read from the upstream API.
+    tag_commit: Option<String>,
+    /// Whether that commit is on the upstream default branch.
+    tag_on_default_branch: Option<bool>,
+    /// Whether GitHub reports the upstream release as immutable.
+    immutable_release: Option<bool>,
     status: &'static str,
     note: Option<String>,
     targets: Vec<Candidate>,
@@ -356,6 +366,83 @@ fn proposal(spec: &tools::ToolSpec, agent: &ureq::Agent) -> Proposal {
     })
 }
 
+/// Where an upstream release tag points, and whether that commit is history
+/// the upstream project merged to its default branch.
+struct TagProvenance {
+    commit: String,
+    default_branch: String,
+    on_default_branch: bool,
+}
+
+/// Resolve `tag` to a commit through the upstream repository's public API,
+/// peeling annotated tags, then ask GitHub's compare API whether that commit
+/// is reachable from the default branch (`behind` or `identical` means it is).
+/// A tag on a branch nobody merged is how a compromised maintainer account
+/// ships a release the project never reviewed.
+fn tag_provenance(
+    repo: &str,
+    tag: &str,
+    fetch_public: &impl Fn(&str, u64, &str) -> Result<Vec<u8>>,
+) -> Result<TagProvenance> {
+    const JSON: &str = "application/vnd.github+json";
+    let get = |url: &str| -> Result<serde_json::Value> {
+        let body = fetch_public(url, 1024 * 1024, JSON)?;
+        serde_json::from_slice(&body).context("malformed GitHub metadata")
+    };
+    let field = |v: &serde_json::Value, path: &[&str]| -> Option<String> {
+        let mut cur = v;
+        for key in path {
+            cur = cur.get(key)?;
+        }
+        cur.as_str().map(str::to_owned)
+    };
+    let is_sha = |s: &str| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit());
+    let reference = get(&format!(
+        "https://api.github.com/repos/{repo}/git/ref/tags/{tag}"
+    ))?;
+    let mut kind = field(&reference, &["object", "type"]).context("tag ref has no type")?;
+    let mut sha = field(&reference, &["object", "sha"]).context("tag ref has no target")?;
+    for _ in 0..3 {
+        if kind != "tag" {
+            break;
+        }
+        if !is_sha(&sha) {
+            bail!("tag object id is not a commit-style SHA");
+        }
+        let object = get(&format!(
+            "https://api.github.com/repos/{repo}/git/tags/{sha}"
+        ))?;
+        kind = field(&object, &["object", "type"]).context("tag object has no type")?;
+        sha = field(&object, &["object", "sha"]).context("tag object has no target")?;
+    }
+    if kind != "commit" || !is_sha(&sha) {
+        bail!("tag does not resolve to a commit");
+    }
+    let meta = get(&format!("https://api.github.com/repos/{repo}"))?;
+    let default_branch = field(&meta, &["default_branch"]).context("no default branch")?;
+    if default_branch.is_empty()
+        || !default_branch
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._/-".contains(&b))
+    {
+        bail!("default branch name is not one sscsb will put in a URL");
+    }
+    let compare = get(&format!(
+        "https://api.github.com/repos/{repo}/compare/{default_branch}...{sha}"
+    ))?;
+    let status = field(&compare, &["status"]).context("compare has no status")?;
+    let on_default_branch = match status.as_str() {
+        "behind" | "identical" => true,
+        "ahead" | "diverged" => false,
+        other => bail!("unexpected compare status `{other}`"),
+    };
+    Ok(TagProvenance {
+        commit: sha,
+        default_branch,
+        on_default_branch,
+    })
+}
+
 /// `Some(note)` when the release is too new (or its age unknown) to propose.
 fn release_age_hold(release: &Release, now: jiff::Timestamp) -> Option<(&'static str, String)> {
     let Some(published) = release
@@ -396,6 +483,9 @@ fn proposal_with_fetch(
         release_api: None,
         checksum_manifest: None,
         checksum_manifest_sha256: None,
+        tag_commit: None,
+        tag_on_default_branch: None,
+        immutable_release: None,
         status: "manual_source_review",
         note: None,
         targets: vec![],
@@ -442,6 +532,31 @@ fn proposal_with_fetch(
             item.status = status;
             item.note = Some(note);
             return Ok(());
+        }
+        item.immutable_release = release.immutable;
+        match tag_provenance(source.repo, &release.tag_name, &fetch_public) {
+            Ok(found) => {
+                item.tag_commit = Some(found.commit.clone());
+                item.tag_on_default_branch = Some(found.on_default_branch);
+                if !found.on_default_branch {
+                    item.status = "tag_not_on_default_branch";
+                    item.note = Some(format!(
+                        "{} points at {}, which is not on {}'s default branch `{}`. A release \
+                         cut from unreviewed history is held for manual review.",
+                        release.tag_name, found.commit, source.repo, found.default_branch
+                    ));
+                    return Ok(());
+                }
+            }
+            Err(error) => {
+                item.status = "tag_provenance_unverified";
+                item.note = Some(format!(
+                    "Could not confirm that {} is on {}'s default branch: {error:#}. Held \
+                     until it can be.",
+                    release.tag_name, source.repo
+                ));
+                return Ok(());
+            }
         }
         let assets = coherent_assets(&release)?;
         let mut manifest = None;
@@ -498,6 +613,16 @@ fn proposal_with_fetch(
         } else {
             "incomplete_proposal_review_required"
         };
+        if release.immutable != Some(true) {
+            let warning = "GitHub does not report this upstream release as immutable, so its \
+                           assets could be replaced after publication. The pinned SHA-256 \
+                           still refuses a replaced asset; check the release page before \
+                           accepting the pin.";
+            item.note = Some(match item.note.take() {
+                Some(earlier) => format!("{earlier} {warning}"),
+                None => warning.into(),
+            });
+        }
         Ok(())
     })();
     if let Err(error) = result {
@@ -656,6 +781,7 @@ mod tests {
             draft: false,
             prerelease: false,
             published_at: None,
+            immutable: None,
             assets: vec![ReleaseAsset {
                 name: name.clone(),
                 id: 52,
@@ -731,6 +857,104 @@ mod tests {
         assert!(report.targets.is_empty());
     }
 
+    const TAG_COMMIT: &str = "1111111111111111111111111111111111111111";
+    const TAG_OBJECT: &str = "2222222222222222222222222222222222222222";
+
+    /// The upstream metadata `tag_provenance` reads, for gitleaks: the tag ref
+    /// (a bare commit, or an annotated tag object peeled to the commit), the
+    /// repository's default branch, and the compare status of that commit
+    /// against it. `None` for any other URL.
+    fn upstream_meta(url: &str, ref_kind: &str, compare: &str) -> Option<Vec<u8>> {
+        let api = "https://api.github.com/repos/gitleaks/gitleaks";
+        let json = if url.starts_with(&format!("{api}/git/ref/tags/")) {
+            let sha = if ref_kind == "tag" {
+                TAG_OBJECT
+            } else {
+                TAG_COMMIT
+            };
+            serde_json::json!({"object": {"type": ref_kind, "sha": sha}})
+        } else if url == format!("{api}/git/tags/{TAG_OBJECT}") {
+            serde_json::json!({"object": {"type": "commit", "sha": TAG_COMMIT}})
+        } else if url == api {
+            serde_json::json!({"default_branch": "master"})
+        } else if url == format!("{api}/compare/master...{TAG_COMMIT}") {
+            serde_json::json!({"status": compare})
+        } else {
+            return None;
+        };
+        Some(serde_json::to_vec(&json).unwrap())
+    }
+
+    /// A candidate whose tag is not on the upstream default branch, or whose
+    /// tag cannot be traced at all, is held before any asset is fetched; one
+    /// on the default branch goes on, peeling an annotated tag to its commit,
+    /// and says so when the upstream release is not immutable.
+    #[test]
+    fn candidates_are_held_unless_their_tag_is_on_the_upstream_default_branch() {
+        let spec = tools::spec("gitleaks").unwrap();
+        let release = |immutable: bool| {
+            serde_json::json!({
+                "tag_name": "v99.0.0",
+                "draft": false,
+                "prerelease": false,
+                "published_at": "2026-11-01T12:00:00Z",
+                "immutable": immutable,
+                "assets": [],
+            })
+        };
+        let latest = "https://api.github.com/repos/gitleaks/gitleaks/releases/latest";
+        for (kind, compare, expected) in [
+            ("commit", "diverged", "tag_not_on_default_branch"),
+            ("tag", "ahead", "tag_not_on_default_branch"),
+        ] {
+            let report = proposal_with_fetch(spec, fixture_now(), |url, _, _| {
+                if url == latest {
+                    return Ok(serde_json::to_vec(&release(true))?);
+                }
+                upstream_meta(url, kind, compare)
+                    .ok_or_else(|| anyhow::anyhow!("asset fetched for a held tag: {url}"))
+            });
+            assert_eq!(report.status, expected, "{kind}/{compare}");
+            assert_eq!(report.tag_commit.as_deref(), Some(TAG_COMMIT));
+            assert_eq!(report.tag_on_default_branch, Some(false));
+            assert!(report.note.unwrap().contains("default branch `master`"));
+            assert!(report.targets.is_empty());
+        }
+
+        let report = proposal_with_fetch(spec, fixture_now(), |url, _, _| {
+            if url == latest {
+                return Ok(serde_json::to_vec(&release(true))?);
+            }
+            bail!("fixture network disabled")
+        });
+        assert_eq!(report.status, "tag_provenance_unverified");
+        assert!(report.targets.is_empty());
+
+        for (immutable, warned) in [(true, false), (false, true)] {
+            let report = proposal_with_fetch(spec, fixture_now(), |url, _, _| {
+                if url == latest {
+                    return Ok(serde_json::to_vec(&release(immutable))?);
+                }
+                if let Some(meta) = upstream_meta(url, "tag", "behind") {
+                    return Ok(meta);
+                }
+                bail!("no assets in this fixture")
+            });
+            assert_eq!(report.tag_on_default_branch, Some(true));
+            assert_eq!(report.immutable_release, Some(immutable));
+            assert_eq!(
+                report
+                    .note
+                    .as_deref()
+                    .is_some_and(|n| n.contains("immutable")),
+                warned,
+                "{:?}",
+                report.note
+            );
+            assert_eq!(report.targets.len(), PLATFORMS.len());
+        }
+    }
+
     #[test]
     fn full_report_requires_every_existing_target_and_matching_manifest() {
         let spec = tools::spec("gitleaks").unwrap();
@@ -777,6 +1001,8 @@ mod tests {
             let report = proposal_with_fetch(spec, fixture_now(), |url, _, _| {
                 if url == "https://api.github.com/repos/gitleaks/gitleaks/releases/latest" {
                     Ok(serde_json::to_vec(&release)?)
+                } else if let Some(meta) = upstream_meta(url, "commit", "behind") {
+                    Ok(meta)
                 } else {
                     assert_eq!(url, format!("https://github.com/gitleaks/gitleaks/releases/download/{tag}/{manifest_name}"));
                     Ok(checksum.as_bytes().to_vec())

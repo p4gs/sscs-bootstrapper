@@ -1,6 +1,11 @@
 # sscsb: immutability-compatible release (draft-then-publish). Builds the
 # artifact set, then over the EXACT bytes it ships:
 #
+#   tag-check  → the tag is annotated, still points at the commit that
+#                triggered the run, sits on the default branch (or a named
+#                release branch), and CHANGELOG.md and the root manifest name
+#                its version; `release` waits on it, so an unreviewed tag
+#                never reaches the signing identity
 #   build      → the build fan-out (the `sscsb:customize` region below),
 #                handed on as run artifacts
 #   release    → collects them, checksums centrally, stages any extra asset,
@@ -59,8 +64,9 @@
 # `sha256sum`; a per-runner split would mean two implementations).
 #
 # The `sscsb:customize-*` regions are the ONLY repository-specific parts: the
-# build job (what gets built, on what), the tarball count it yields, and any
-# extra non-tarball asset this repository ships in its release.
+# branches a release tag may sit on, the build job (what gets built, on what),
+# the tarball count it yields, and any extra non-tarball asset this repository
+# ships in its release.
 # Everything else is shared verbatim between the template sscsb ships and
 # sscsb's own release pipeline — a test in the sscsb repository holds the two
 # in byte parity.
@@ -77,6 +83,112 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Before anything is built or signed, the tag itself is checked. A release
+  # tag is the one input a person with push access controls outright, so it
+  # must point at reviewed history: a commit already on the default branch
+  # (or a named release branch), with the changelog and the package manifest
+  # naming the same version. A tag pushed on an unmerged commit stops here,
+  # before the `release` job can reach the signing identity.
+  tag-check:
+    name: tag is reviewed history
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      TAG: ${{ github.ref_name }}
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+      # sscsb:customize-begin release-branches — branches, besides the default
+      # branch, whose commits may be tagged for release (space-separated, exact
+      # names, e.g. "release/1.x"), and whether the tag must be an annotated
+      # (`git tag -a` / `-s`) tag rather than a bare ref.
+      RELEASE_BRANCHES: ""
+      REQUIRE_ANNOTATED_TAG: "true"
+      # sscsb:customize-end release-branches
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@bf7454d06d71f1098171f2acdf0cd4708d7b5920 # v2.20.0
+        with:
+          egress-policy: audit
+      - name: Checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Tag points at this commit, on a release branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Read the tag from the API, not the checkout: actions/checkout can
+          # rewrite an annotated tag as a lightweight one locally.
+          ref_json="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}")"
+          type="$(jq -r '.object.type' <<<"$ref_json")"
+          target="$(jq -r '.object.sha' <<<"$ref_json")"
+          if [ "$type" = "tag" ]; then
+            target="$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${target}" --jq '.object.sha')"
+          elif [ "$REQUIRE_ANNOTATED_TAG" = "true" ]; then
+            echo "::error::${TAG} is a lightweight tag. Release tags must be annotated (git tag -a or -s) so they carry who tagged and when."
+            exit 1
+          fi
+          if [ "$target" != "$GITHUB_SHA" ]; then
+            echo "::error::${TAG} now points at ${target}, not ${GITHUB_SHA} that triggered this run. The tag moved; nothing is released."
+            exit 1
+          fi
+          on_branch=""
+          for branch in ${DEFAULT_BRANCH} ${RELEASE_BRANCHES}; do
+            if git merge-base --is-ancestor "$GITHUB_SHA" "refs/remotes/origin/${branch}" 2>/dev/null; then
+              on_branch="$branch"
+              break
+            fi
+          done
+          if [ -z "$on_branch" ]; then
+            echo "::error::${GITHUB_SHA} is not on ${DEFAULT_BRANCH}${RELEASE_BRANCHES:+ or ${RELEASE_BRANCHES}}. Merge it through review before tagging it."
+            exit 1
+          fi
+          echo "${TAG} -> ${GITHUB_SHA}, on ${on_branch}"
+      - name: Changelog and manifest name this version
+        run: |
+          set -euo pipefail
+          version="${TAG#v}"
+          if [ -f CHANGELOG.md ]; then
+            escaped="$(printf '%s' "$version" | sed 's/[.]/\\./g')"
+            if ! grep -Eq "^#+ .*(\[|v|[[:space:]])${escaped}(\]|[[:space:]]|$)" CHANGELOG.md; then
+              echo "::error::CHANGELOG.md has no heading for ${version}. Add the release notes before tagging."
+              exit 1
+            fi
+          else
+            echo "No CHANGELOG.md; changelog check skipped."
+          fi
+          python3 -I - "$version" <<'PY'
+          import json, os, sys, tomllib
+          want = sys.argv[1]
+          found = []
+          if os.path.isfile("Cargo.toml"):
+              with open("Cargo.toml", "rb") as f:
+                  cargo = tomllib.load(f)
+              v = cargo.get("package", {}).get("version")
+              if not isinstance(v, str):
+                  v = cargo.get("workspace", {}).get("package", {}).get("version")
+              if isinstance(v, str):
+                  found.append(("Cargo.toml", v))
+          if os.path.isfile("package.json"):
+              with open("package.json", encoding="utf-8") as f:
+                  v = json.load(f).get("version")
+              if isinstance(v, str):
+                  found.append(("package.json", v))
+          if os.path.isfile("pyproject.toml"):
+              with open("pyproject.toml", "rb") as f:
+                  v = tomllib.load(f).get("project", {}).get("version")
+              if isinstance(v, str):
+                  found.append(("pyproject.toml", v))
+          bad = [(path, v) for path, v in found if v != want]
+          for path, v in bad:
+              print(f"::error::{path} says version {v}, the tag says {want}.")
+          if not found:
+              print("No root manifest with a static version; manifest check skipped.")
+          sys.exit(1 if bad else 0)
+          PY
+
   # sscsb:customize-begin build — one job per artifact set. Whatever this job
   # uploads as dist/*.tar.gz under a `build-*` artifact name is what the
   # `release` job below collects, checksums, attests, signs and ships.
@@ -113,7 +225,7 @@ jobs:
 
   release:
     name: checksum, attest & sign
-    needs: build
+    needs: [tag-check, build]
     runs-on: ubuntu-latest
     # The signing identity is only reachable through the `release`
     # environment, so its deployment rules decide which refs may sign. Allow
