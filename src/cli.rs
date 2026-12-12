@@ -63,9 +63,9 @@ enum Command {
         format: String,
     },
     /// Remediate remote GitHub settings toward OpenSSF-Scorecard alignment
-    /// (branch protection today). DRY-RUN unless --apply.
+    /// (branch protection, and the release-tag ruleset). DRY-RUN unless --apply.
     Harden {
-        /// Control to remediate (default: branch-protection)
+        /// Control to remediate: branch-protection (default) or release-secrets
         control: Option<String>,
         /// Actually write the changes (default: print the plan only)
         #[arg(long)]
@@ -1054,10 +1054,11 @@ fn cmd_harden(
         "branch-protection" => {
             crate::harden::harden_branch_protection(&ctx, cfg, apply, require_reviews)
         }
+        "release-secrets" => crate::release_secrets::harden_release_secrets(&ctx, cfg, apply),
         other => {
             eprintln!(
                 "sscsb error: `harden` does not support control `{other}` yet \
-                 (supported: branch-protection)"
+                 (supported: branch-protection, release-secrets)"
             );
             return fail(2);
         }

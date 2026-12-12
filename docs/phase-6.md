@@ -99,8 +99,13 @@ make the error go away — that is the state this phase exists to end.
 An OIDC identity is only as strong as the gate in front of it. Without a
 protected environment, anyone who can dispatch the workflow can publish, and
 the fact that no token was involved buys you nothing. So `trusted-publishing`
-also reads `repos/{slug}/environments/release` and checks for real protection
-rules — required reviewers, a wait timer, a deployment-branch policy.
+also reads `repos/{slug}/environments/release` and checks that its
+deployment-branch policy admits only refs a freshly pushed branch cannot match
+— a tag rule such as `v*`, or protected branches only. Required reviewers and a
+wait timer alone fail: they do not stop a workflow on any branch from
+requesting the environment, so they are a speed bump, not a gate. The same
+check backs the `release-secrets` control
+([Phase 3](phase-3.md#release-credentials-limited-to-protected-refs)).
 
 That read degrades rather than failing whenever it could not be performed: `gh`
 absent, no remote, no auth. GitHub also answers **404 for both** "no such

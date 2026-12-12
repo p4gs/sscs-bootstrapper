@@ -312,6 +312,7 @@ pub fn audit_workflow(file: &str, content: &str, extended: bool) -> Result<Vec<F
         let mut of_doc = Vec::new();
         audit_permissions(file, doc, &mut of_doc);
         audit_uses_refs(file, doc, &mut of_doc);
+        audit_unscoped_release_credentials(file, doc, &mut of_doc);
 
         if extended {
             audit_pull_request_target(file, doc, content, &mut of_doc);
@@ -845,6 +846,145 @@ fn audit_secret_exposure(file: &str, doc: &Yaml, findings: &mut Vec<Finding>) {
                 ));
             }
         }
+    }
+}
+
+/// Why a workflow's triggers let a ref that no review has touched run it, or
+/// `None` when every trigger is limited to refs that someone has to merge or
+/// tag first.
+///
+/// A branch is a ref anyone with push access can create, and on `push:` or
+/// `pull_request:` from that branch the job runs the branch's own copy of the
+/// workflow with the repository's secrets in reach. That is how a stolen
+/// release key leaves a repository without a single review: push a branch,
+/// let CI hand the secret to the branch's code. `push:` limited to named
+/// branches, or to tags alone, is left out, because those refs are the ones
+/// branch protection and the tag ruleset guard.
+fn unreviewed_ref_trigger(doc: &Yaml) -> Option<&'static str> {
+    let on = &doc["on"];
+    let names: Vec<&str> = match on {
+        Yaml::String(s) => vec![s.as_str()],
+        Yaml::Array(a) => a.iter().filter_map(Yaml::as_str).collect(),
+        Yaml::Hash(h) => h.keys().filter_map(Yaml::as_str).collect(),
+        _ => Vec::new(),
+    };
+    if names.contains(&"pull_request_target") {
+        return Some("`pull_request_target`");
+    }
+    if names.contains(&"pull_request") {
+        return Some("`pull_request`");
+    }
+    if !names.contains(&"push") {
+        return None;
+    }
+    let push = &on["push"];
+    let filters = |key: &str| -> Option<Vec<String>> {
+        match &push[key] {
+            Yaml::String(s) => Some(vec![s.clone()]),
+            Yaml::Array(a) => Some(
+                a.iter()
+                    .filter_map(Yaml::as_str)
+                    .map(str::to_string)
+                    .collect(),
+            ),
+            _ => None,
+        }
+    };
+    let branches = filters("branches");
+    let tags = filters("tags").or_else(|| filters("tags-ignore"));
+    if filters("branches-ignore").is_some() {
+        return Some("`push` with `branches-ignore`");
+    }
+    match branches {
+        // Tags alone: a branch push never runs it.
+        None if tags.is_some() => None,
+        None => Some("`push` on every branch"),
+        Some(list) => list
+            .iter()
+            .any(|b| b.contains(['*', '?', '[']) || b.starts_with('!'))
+            .then_some("`push` with a branch pattern"),
+    }
+}
+
+/// Every string anywhere under a YAML node, keys included.
+fn yaml_strings<'a>(node: &'a Yaml, out: &mut Vec<&'a str>) {
+    match node {
+        Yaml::String(s) => out.push(s),
+        Yaml::Array(a) => a.iter().for_each(|v| yaml_strings(v, out)),
+        Yaml::Hash(h) => h.iter().for_each(|(k, v)| {
+            yaml_strings(k, out);
+            yaml_strings(v, out);
+        }),
+        _ => {}
+    }
+}
+
+/// What a job holds that a release thief wants: a named secret other than the
+/// job's own `GITHUB_TOKEN`, every secret at once (`secrets: inherit`), or the
+/// right to mint an OIDC token a cloud or a registry trusts.
+fn release_credentials_held(doc: &Yaml, job: &Yaml) -> Option<&'static str> {
+    if job["secrets"].as_str() == Some("inherit") {
+        return Some("every secret (`secrets: inherit`)");
+    }
+    let mut strings = Vec::new();
+    yaml_strings(job, &mut strings);
+    let names_a_secret = strings.iter().any(|s| {
+        let mut rest = *s;
+        while let Some(at) = rest.find("secrets.") {
+            let tail = &rest[at + "secrets.".len()..];
+            let name: String = tail
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            if !name.is_empty() && !name.eq_ignore_ascii_case("GITHUB_TOKEN") {
+                return true;
+            }
+            rest = tail;
+        }
+        false
+    });
+    if names_a_secret || job["secrets"].as_hash().is_some_and(|h| !h.is_empty()) {
+        return Some("a repository or organization secret");
+    }
+    let perms = if job["permissions"].is_badvalue() {
+        &doc["permissions"]
+    } else {
+        &job["permissions"]
+    };
+    if permissions_is_write_all(perms) || write_scopes(perms).iter().any(|s| s == "id-token") {
+        return Some("`id-token: write`");
+    }
+    None
+}
+
+/// A job that reads release credentials, starts from a ref nobody reviewed,
+/// and names no `environment:` hands those credentials to whoever can push a
+/// branch. Behind an environment, the secret lives in the environment and its
+/// deployment-branch rule decides which refs may read it (see the
+/// `release-secrets` control); without one, the rule is "any ref that triggers
+/// this file". Warn, not error: CI that uploads coverage with a token on every
+/// pull request is common and often deliberate — the finding asks the owner to
+/// decide, it does not decide for them.
+fn audit_unscoped_release_credentials(file: &str, doc: &Yaml, findings: &mut Vec<Finding>) {
+    let Some(trigger) = unreviewed_ref_trigger(doc) else {
+        return;
+    };
+    for (name, job) in jobs(doc) {
+        if !job["environment"].is_badvalue() && !job["environment"].is_null() {
+            continue;
+        }
+        let Some(held) = release_credentials_held(doc, job) else {
+            continue;
+        };
+        findings.push(Finding::new(
+            Severity::Warn,
+            file,
+            format!(
+                "job `{name}` reads {held} with no `environment:`, and {trigger} runs it from \
+                 a ref no one reviewed — anyone who can push a branch can read it; move the \
+                 credential into an environment limited to protected refs, or drop the trigger"
+            ),
+        ));
     }
 }
 
@@ -1610,6 +1750,76 @@ jobs:
           persist-credentials: false
       - run: cargo build --locked
 "#;
+
+    fn unscoped_findings(wf: &str) -> Vec<Finding> {
+        audit_workflow("wf.yml", wf, false)
+            .unwrap()
+            .into_iter()
+            .filter(|f| f.message.contains("with no `environment:`"))
+            .collect()
+    }
+
+    fn wf_with(on: &str, job_extra: &str) -> String {
+        format!(
+            "name: x\non:\n{on}\npermissions:\n  contents: read\njobs:\n  ship:\n    \
+             runs-on: ubuntu-latest\n{job_extra}    steps:\n      - run: make\n"
+        )
+    }
+
+    #[test]
+    fn a_secret_read_on_any_pushed_branch_with_no_environment_is_flagged() {
+        let env = "    env:\n      TOKEN: ${{ secrets.NPM_TOKEN }}\n";
+        for on in [
+            "  push:",
+            "  pull_request:",
+            "  push:\n    branches: ['**']",
+            "  push:\n    branches-ignore: [main]",
+        ] {
+            let f = unscoped_findings(&wf_with(on, env));
+            assert_eq!(f.len(), 1, "{on}: {f:?}");
+            assert_eq!(f[0].severity, Severity::Warn);
+            assert!(f[0].message.contains("job `ship`"), "{f:?}");
+            assert!(f[0].message.contains("a repository or organization secret"));
+        }
+    }
+
+    #[test]
+    fn oidc_and_inherited_secrets_count_as_release_credentials() {
+        let oidc = "    permissions:\n      id-token: write\n";
+        let f = unscoped_findings(&wf_with("  push:", oidc));
+        assert!(f[0].message.contains("`id-token: write`"), "{f:?}");
+
+        let inherit = "name: x\non: pull_request\npermissions: {}\njobs:\n  call:\n    \
+                       uses: ./.github/workflows/r.yml\n    secrets: inherit\n";
+        let f = unscoped_findings(inherit);
+        assert!(f[0].message.contains("secrets: inherit"), "{f:?}");
+    }
+
+    #[test]
+    fn an_environment_a_tag_only_push_or_a_named_branch_leaves_the_job_alone() {
+        let env = "    env:\n      TOKEN: ${{ secrets.NPM_TOKEN }}\n";
+        let gated = "    environment: release\n    env:\n      TOKEN: ${{ secrets.NPM_TOKEN }}\n";
+        assert!(unscoped_findings(&wf_with("  push:", gated)).is_empty());
+        assert!(unscoped_findings(&wf_with("  push:\n    tags: ['v*']", env)).is_empty());
+        assert!(unscoped_findings(&wf_with("  push:\n    branches: [main]", env)).is_empty());
+        assert!(unscoped_findings(&wf_with("  workflow_dispatch:", env)).is_empty());
+        // The job's own GITHUB_TOKEN is not a release credential.
+        let own = "    env:\n      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}\n";
+        assert!(unscoped_findings(&wf_with("  pull_request:", own)).is_empty());
+    }
+
+    #[test]
+    fn every_workflow_sscsb_ships_or_runs_keeps_release_credentials_in_an_environment() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        for dir in ["templates/workflows", ".github/workflows"] {
+            for entry in std::fs::read_dir(root.join(dir)).unwrap() {
+                let path = entry.unwrap().path();
+                let content = std::fs::read_to_string(&path).unwrap();
+                let f = unscoped_findings(&content);
+                assert!(f.is_empty(), "{}: {f:?}", path.display());
+            }
+        }
+    }
 
     #[test]
     fn clean_pinned_workflow_passes_basic_and_extended() {
@@ -2397,10 +2607,12 @@ esac
     }
 
     /// Wrap a job-level permissions block in a workflow that is otherwise
-    /// clean, so the only findings under test are the permissions ones.
+    /// clean, so the only findings under test are the permissions ones. It
+    /// runs on release tags, as a release job does, so a credential-bearing
+    /// grant does not also draw the no-environment finding.
     fn job_perms(block: &str) -> String {
         format!(
-            "on: push\npermissions:\n  contents: read\njobs:\n  b:\n    \
+            "on:\n  push:\n    tags: ['v*']\npermissions:\n  contents: read\njobs:\n  b:\n    \
              runs-on: ubuntu-latest\n    permissions:\n{block}    steps:\n      - run: echo hi\n"
         )
     }

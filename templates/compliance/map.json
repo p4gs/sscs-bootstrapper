@@ -308,6 +308,16 @@
       "notes": "Federated short-lived tokens replace long-lived PATs, limiting the blast radius of CI credential theft to minutes.",
       "osps": []
     },
+    "release-secrets": {
+      "name": "Release credentials limited to protected refs",
+      "phase": 3,
+      "slsa": ["Build L3: Provenance is Unforgeable"],
+      "ssdf": ["PO.5.1", "PS.1.1"],
+      "cra": ["Annex I Part I(2)(d) (protection against unauthorised access)"],
+      "badge": [],
+      "notes": "Signing keys, registry tokens and the release OIDC identity are reachable only through a release environment whose deployment rules a freshly pushed branch or tag cannot match, release-like Actions secrets are not stored at repository or organization level (readable from any branch), and an active tag ruleset restricts creating, moving and deleting v* tags. Closes the probe-branch path used in the 2026 HashiCorp release-key theft. Reads secret NAMES only, never values.",
+      "osps": ["OSPS-BR-07"]
+    },
     "harden-runner": {
       "name": "CI runner egress/tamper monitoring (Harden-Runner)",
       "phase": 3,

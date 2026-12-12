@@ -254,7 +254,8 @@ to "test" a repo — run `sscsb verify` instead.
 
 ## `sscsb harden` is the one that writes remotely
 
-`sscsb harden` changes GitHub repository settings — branch protection today.
+`sscsb harden` changes GitHub repository settings — branch protection, and
+(`sscsb harden release-secrets`) a ruleset that guards `v*` release tags.
 It **prints a plan and changes nothing** unless you pass `--apply`.
 
 Do not pass `--apply` without explicit human instruction for that specific
@@ -267,7 +268,7 @@ branch, and it is not a local, revertable edit.
 |------|---------|
 | `0` | harden reached the remote and read it. This says nothing about whether changes are pending — a dry run that printed a plan full of changes still exits `0`. |
 | `1` | harden could not do its job: no `general.github_repo` *and* no origin remote, `gh` missing, no branch-protection ruleset targeting any configured branch, or an `--apply` write that failed. |
-| `2` | A control `harden` does not support. Only `branch-protection` exists today. |
+| `2` | A control `harden` does not support. Only `branch-protection` and `release-secrets` exist today. |
 
 The plain `sscsb harden` dry run exits `1` in a repo with no GitHub remote
 configured. Against the gating table that reads as "a gate failed" — it is not.
