@@ -66,6 +66,12 @@ has write credentials; they emit a candidate report. Normal installs never
 invoke the proposer. Renovate can still bump Rust dependencies but is not the
 authority for these tools.
 
+The proposer holds back any release published less than seven days ago, and
+any release whose publication time the source does not report, with the
+status `release_too_new` or `release_age_unknown`. It checks this before it
+fetches a single asset, so a freshly published release, including one signed
+with stolen keys, is never proposed until it has been public for a week.
+
 A candidate review compares the old and proposed version and every previously
 supported OS/architecture, exact asset identity and digest, publisher checksum
 or trusted signature/attestation, archive layout, and platform loss. Re-hash the extracted Gitleaks and TruffleHog

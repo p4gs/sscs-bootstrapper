@@ -561,6 +561,72 @@ fn check_json(dest: &str, content: &str) -> ShapeVerdict {
     }
 }
 
+/// Does a (comment-stripped, parseable) Renovate config hold new releases
+/// back for a while before proposing them?
+///
+/// A release signed with a stolen key is usually spotted within days of
+/// publication; `minimumReleaseAge` keeps it out of update PRs for that long.
+/// Returns `(true, why)` when the wait is missing and `required` is set, which
+/// the caller reports as DEGRADED rather than FAIL: `install_all` never
+/// rewrites an existing `renovate.json5`, so repos bootstrapped before the
+/// template carried the wait must be told, not broken.
+fn renovate_release_age(dest: &str, content: &str, required: bool) -> (bool, String) {
+    let stripped = strip_line_comments(content);
+    let age = serde_json::from_str::<serde_json::Value>(&stripped)
+        .ok()
+        .and_then(|v| v.get("minimumReleaseAge").cloned());
+    let days = age
+        .as_ref()
+        .and_then(|v| v.as_str())
+        .and_then(release_age_days);
+    match (days, required) {
+        (Some(d), _) if d > 0.0 => (
+            false,
+            format!(
+                "{dest}: updates wait `{}` after release before Renovate proposes them ✓",
+                age.as_ref().and_then(|v| v.as_str()).unwrap_or_default()
+            ),
+        ),
+        (_, false) => (
+            false,
+            format!(
+                "{dest}: no release-age wait (`minimumReleaseAge`) — accepted, \
+                 `require_release_age = false` in .sscsb/config.toml"
+            ),
+        ),
+        (_, true) => (
+            true,
+            format!(
+                "{dest}: no release-age wait — Renovate can propose a release minutes after \
+                 it is published, before anyone has had a chance to spot a bad one. Add \
+                 `\"minimumReleaseAge\": \"3 days\"` (see sscsb's template), or set \
+                 `require_release_age = false` under [controls.renovate] to accept this"
+            ),
+        ),
+    }
+}
+
+/// Days in a Renovate duration string such as `3 days`, `72 hours` or
+/// `1 week`. `None` for anything else, so an unrecognised value is reported as
+/// a missing wait rather than credited.
+fn release_age_days(value: &str) -> Option<f64> {
+    let mut parts = value.split_whitespace();
+    let n: f64 = parts.next()?.parse().ok()?;
+    let unit = parts.next()?.to_ascii_lowercase();
+    if parts.next().is_some() || !n.is_finite() || n < 0.0 {
+        return None;
+    }
+    let per_day = match unit.trim_end_matches('s') {
+        "minute" | "min" => 1.0 / 1440.0,
+        "hour" | "hr" | "h" => 1.0 / 24.0,
+        "day" | "d" => 1.0,
+        "week" | "w" => 7.0,
+        "month" => 30.0,
+        _ => return None,
+    };
+    Some(n * per_day)
+}
+
 fn check_toml(dest: &str, content: &str) -> ShapeVerdict {
     match content.parse::<toml::Value>() {
         Err(err) => ShapeVerdict::Broken(format!("{dest} is NOT valid TOML ({err})")),
@@ -3416,7 +3482,9 @@ pub fn verify_template_control(ctx: &Ctx, control: &'static str) -> VerifyResult
             ));
             continue;
         };
-        match check_shape(a.dest, &content) {
+        let verdict = check_shape(a.dest, &content);
+        let sound = matches!(verdict, ShapeVerdict::Sound(_));
+        match verdict {
             ShapeVerdict::Sound(m) => messages.push(m),
             ShapeVerdict::Unprovable(m) => {
                 unprovable += 1;
@@ -3428,6 +3496,18 @@ pub fn verify_template_control(ctx: &Ctx, control: &'static str) -> VerifyResult
                     "{m} — run `sscsb init` after deleting it to regenerate"
                 ));
             }
+        }
+        if sound && control == "renovate" {
+            let required = ctx
+                .config
+                .as_ref()
+                .and_then(|c| c.control_opt_bool("renovate", "require_release_age"))
+                .unwrap_or(true);
+            let (wait_missing, note) = renovate_release_age(a.dest, &content, required);
+            if wait_missing {
+                unprovable += 1;
+            }
+            messages.push(note);
         }
     }
     let outcome = if broken > 0 {
@@ -3942,6 +4022,79 @@ mod tests {
         let result = verify_template_control(&ctx, "renovate");
         assert_eq!(result.outcome, Outcome::Degraded, "{:?}", result.messages);
         assert!(result.messages[0].contains("could not parse it as comment-stripped JSON"));
+    }
+
+    #[test]
+    fn the_shipped_renovate_template_holds_updates_back() {
+        let (_d, ctx) = repo();
+        let result = verify_template_control(&ctx, "renovate");
+        assert_eq!(result.outcome, Outcome::Pass, "{:?}", result.messages);
+        assert!(result
+            .messages
+            .iter()
+            .any(|m| m.contains("wait `3 days` after release")));
+    }
+
+    #[test]
+    fn a_renovate_config_without_a_release_age_wait_degrades() {
+        let (_d, ctx) = repo();
+        std::fs::write(
+            ctx.root.join("renovate.json5"),
+            "// old install\n{\n  \"extends\": [\"config:recommended\"]\n}\n",
+        )
+        .unwrap();
+        let result = verify_template_control(&ctx, "renovate");
+        assert_eq!(result.outcome, Outcome::Degraded, "{:?}", result.messages);
+        assert!(result
+            .messages
+            .iter()
+            .any(|m| m.contains("no release-age wait")));
+
+        // An explicit zero is no wait either.
+        std::fs::write(
+            ctx.root.join("renovate.json5"),
+            "{\n  \"minimumReleaseAge\": \"0 days\"\n}\n",
+        )
+        .unwrap();
+        let result = verify_template_control(&ctx, "renovate");
+        assert_eq!(result.outcome, Outcome::Degraded, "{:?}", result.messages);
+    }
+
+    #[test]
+    fn a_repo_can_accept_renovate_without_a_release_age_wait() {
+        let (_d, ctx) = repo();
+        std::fs::write(
+            ctx.root.join("renovate.json5"),
+            "{\n  \"extends\": [\"config:recommended\"]\n}\n",
+        )
+        .unwrap();
+        let cfg = ctx.config_path();
+        let text = std::fs::read_to_string(&cfg).unwrap().replace(
+            "[controls.renovate]\nenabled = true\nrequire_release_age = true",
+            "[controls.renovate]\nenabled = true\nrequire_release_age = false",
+        );
+        std::fs::write(&cfg, text).unwrap();
+        let ctx = Ctx {
+            config: crate::config::Config::load(&ctx.root).unwrap(),
+            ..ctx
+        };
+        let result = verify_template_control(&ctx, "renovate");
+        assert_eq!(result.outcome, Outcome::Pass, "{:?}", result.messages);
+        assert!(result
+            .messages
+            .iter()
+            .any(|m| m.contains("require_release_age = false")));
+    }
+
+    #[test]
+    fn release_age_durations_parse_conservatively() {
+        assert_eq!(release_age_days("3 days"), Some(3.0));
+        assert_eq!(release_age_days("1 week"), Some(7.0));
+        assert_eq!(release_age_days("72 hours"), Some(3.0));
+        assert_eq!(release_age_days("soon"), None);
+        assert_eq!(release_age_days("3 fortnights"), None);
+        assert_eq!(release_age_days("-1 days"), None);
+        assert_eq!(release_age_days("3 days please"), None);
     }
 
     #[test]

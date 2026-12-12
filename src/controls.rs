@@ -213,10 +213,14 @@ pub const CONTROLS: &[ControlDef] = &[
         id: "renovate",
         phase: 2,
         name: "Renovate onboarding",
-        summary: "Automated dependency updates with digest pinning + lockfile maintenance",
+        summary: "Automated dependency updates with digest pinning, lockfile maintenance and a release-age wait",
         default_enabled: true,
         tools: &[],
-        default_options: &[],
+        // `require_release_age`: verify reports a renovate config with no
+        // `minimumReleaseAge` as DEGRADED. A repo that has decided to take
+        // updates the moment they publish sets it to false, and verify then
+        // notes the decision instead of warning about it.
+        default_options: &[("require_release_age", "true")],
     },
     ControlDef {
         id: "package-trust",
