@@ -3502,7 +3502,7 @@ mod tests {
         for a in DIST_ARTIFACTS {
             assert!(
                 a.content.contains(
-                    "step-security/harden-runner@bf7454d06d71f1098171f2acdf0cd4708d7b5920"
+                    "step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab"
                 ),
                 "{} lacks the pinned harden-runner step",
                 a.dest

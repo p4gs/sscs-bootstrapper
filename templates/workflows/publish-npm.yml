@@ -39,9 +39,32 @@ jobs:
       id-token: write # npm Trusted Publishing + provenance attestation
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@bf7454d06d71f1098171f2acdf0cd4708d7b5920 # v2.20.0
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          # Block mode: this job holds a release credential, so its runner may
+          # reach only the hosts this job's own steps need, listed below.
+          # Anything else that runs here, a dependency's install or build
+          # script included, is refused. GitHub's runner endpoints
+          # (*.actions.githubusercontent.com and the artifact store) belong to
+          # the runner and are not listed. If a step fails because a host it
+          # needs is missing, add that host inside the region rather than going
+          # back to audit. The free Harden-Runner tier enforces this only on
+          # public repositories using GitHub-hosted runners.
+          egress-policy: block
+          # sscsb:customize-begin npm-egress — the hosts for
+          # checkout, Node downloads, the npm registry, and Sigstore for the
+          # provenance statement.
+          allowed-endpoints: >
+            github.com:443
+            api.github.com:443
+            objects.githubusercontent.com:443
+            release-assets.githubusercontent.com:443
+            nodejs.org:443
+            registry.npmjs.org:443
+            fulcio.sigstore.dev:443
+            rekor.sigstore.dev:443
+            tuf-repo-cdn.sigstore.dev:443
+          # sscsb:customize-end npm-egress
       - name: Checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
