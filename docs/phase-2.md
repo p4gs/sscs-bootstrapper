@@ -181,6 +181,39 @@ line never yields two findings. And a crate declaring
 finding: cargo-fuzz ignores `Cargo.lock` by design and the crate is never built
 for release.
 
+### Terraform and OpenTofu
+
+A provider release signed with a stolen registry key reaches a project only
+when `terraform init` is free to pick a new release. So `dependency-pinning`
+also reads `.tf` and `.tofu` files (never `.terraform/`, which holds downloaded
+copies of other people's modules) and the workflow and script lines that run
+`init`:
+
+| Check | Result |
+|---|---|
+| Every root module has a committed `.terraform.lock.hcl` | Degraded |
+| Providers in `required_providers` name one release (`version = "5.31.0"`) | Degraded |
+| Registry modules have an exact `version`; git module sources use `?ref=` with a full commit SHA | Degraded |
+| No `terraform init -upgrade` or `tofu init -upgrade` in workflows or scripts | Degraded |
+| Lock entries carry `zh:` hashes and `h1:` hashes for more than one platform | Info |
+| `init` in a workflow uses `-lockfile=readonly` | Info |
+
+A root module is a directory that declares `required_providers`, a `backend`
+or a `cloud` block, and that no other module in the repository sources by a
+local path; a child module is locked by the root that calls it. The lock file
+covers providers only, which is why modules need their own exact pins.
+
+These findings make the control `Degraded` (with
+`degraded_reason = advisory`), never `Fail`, so a repository that passed before
+Terraform was checked does not start failing on upgrade. An `Error` anywhere
+else still fails it. A repository with no Terraform files sees no change.
+
+To fix a thin lock, run `terraform providers lock` with one `-platform=` per OS
+you run `init` on (for example `-platform=linux_amd64 -platform=darwin_arm64`).
+Renovate's template groups Terraform provider and module updates, pins ranges
+to one release, and moves the lock file in the same PR, after the same
+release-age wait as every other update.
+
 ## Package trust — the AI-era control
 
 A model will confidently tell you to install a package that does not exist. If an

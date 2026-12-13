@@ -10,6 +10,13 @@ versions.
 
 ### Added
 
+- `dependency-pinning` reads Terraform and OpenTofu: a missing
+  `.terraform.lock.hcl` for a root module, provider version ranges, registry
+  modules without an exact version, git modules not pinned to a commit, and
+  `init -upgrade` in workflows or scripts make the control `Degraded`
+  (`degraded_reason = advisory`), never `Fail`. Single-platform locks and CI
+  `init` without `-lockfile=readonly` are notes. Renovate's template pins and
+  groups Terraform updates. See [phase 2](docs/phase-2.md#terraform-and-opentofu).
 - Default installation and reconciliation to reviewed tool pins using a
   private cache and exact official release SHA-256 hashes. Added
   `sscsb tools sync`, three opt-out channels, and a separate SSCSB command
