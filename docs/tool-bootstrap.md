@@ -72,6 +72,14 @@ status `release_too_new` or `release_age_unknown`. It checks this before it
 fetches a single asset, so a freshly published release, including one signed
 with stolen keys, is never proposed until it has been public for a week.
 
+It then traces the release tag through the upstream repository's API, peeling
+an annotated tag to its commit, and asks whether that commit is on the
+upstream default branch. A tag on history the project never merged is held
+with the status `tag_not_on_default_branch`; a tag it cannot trace is held as
+`tag_provenance_unverified`. The report records the commit
+(`tag_commit`), the answer (`tag_on_default_branch`), and whether GitHub marks
+the release immutable (`immutable_release`), with a note when it does not.
+
 A candidate review compares the old and proposed version and every previously
 supported OS/architecture, exact asset identity and digest, publisher checksum
 or trusted signature/attestation, archive layout, and platform loss. Re-hash the extracted Gitleaks and TruffleHog
