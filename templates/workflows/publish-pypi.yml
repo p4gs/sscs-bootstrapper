@@ -55,12 +55,18 @@ jobs:
             echo "::error::no pyproject.toml — nothing to publish"
             exit 1
           fi
+      - name: Install Socket Firewall Free
+        uses: SocketDev/action@9ba0dc64cc8718a5e775c1cbcad779f4788bf6a6 # v1.4.0
+        with:
+          mode: firewall-free
       # CUSTOMIZE: pin `build` (and any backend it needs) in a hash-pinned
       # requirements file if your threat model covers the build frontend too.
       - name: Build sdist and wheel
         run: |
           set -uo pipefail
-          python -m pip install build
+          # `sfw` routes the PyPI fetch through Socket Firewall
+          # (control socket-firewall-ci).
+          sfw python -m pip install build
           python -m build
       # An empty dist/ must fail loudly. "Nothing was uploaded" must never be
       # indistinguishable from "everything was uploaded".

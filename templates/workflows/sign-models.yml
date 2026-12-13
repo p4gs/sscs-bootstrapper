@@ -34,8 +34,14 @@ jobs:
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           persist-credentials: false
+      - name: Install Socket Firewall Free
+        uses: SocketDev/action@9ba0dc64cc8718a5e775c1cbcad779f4788bf6a6 # v1.4.0
+        with:
+          mode: firewall-free
       - name: Install model-signing (pinned)
-        run: python3 -m pip install --user "model-signing==1.1.1"
+        # `sfw` routes the PyPI fetch through Socket Firewall
+        # (control socket-firewall-ci).
+        run: sfw python3 -m pip install --user "model-signing==1.1.1"
       - name: Sign models (Sigstore keyless)
         env:
           MODEL_PATH: ${{ github.event.inputs.model_path || 'models' }}
