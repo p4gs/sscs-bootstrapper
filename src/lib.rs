@@ -18,6 +18,7 @@
 //! - [`deps`] — package trust (existence, approval, typosquat heuristics)
 //! - [`sbom`] / [`scan`] / [`sast`] — Syft / Trivy+OSV / OpenGrep+Semgrep
 //! - [`provenance`] — slsa-verifier, DSSE/in-toto, cosign, AI receipts
+//! - [`release_secrets`] — `release-secrets`: can a freshly pushed ref reach release credentials?
 //! - [`socket_firewall`] — `socket-firewall-ci`: are committed workflow installs behind `sfw`?
 //! - [`local_scan`] — the local lane: a signed, workstation-produced scan record
 //! - [`skill`] — the bundled agent skill (`sscsb skill install | print | check`)
@@ -50,6 +51,7 @@ pub mod pinning;
 pub mod platform;
 pub mod provenance;
 mod python_bootstrap;
+pub mod release_secrets;
 mod repo_file;
 pub mod sast;
 pub mod sbom;

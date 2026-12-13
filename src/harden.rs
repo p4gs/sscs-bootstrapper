@@ -418,7 +418,7 @@ pub fn writable_ruleset_body(body: &Value) -> Value {
 
 /// PUT the updated ruleset back, piping the JSON body via stdin (`--input -`).
 /// Network boundary — excluded from coverage.
-fn put_ruleset(ctx: &Ctx, slug: &str, id: u64, body: &Value) -> anyhow::Result<()> {
+pub(crate) fn put_ruleset(ctx: &Ctx, slug: &str, id: u64, body: &Value) -> anyhow::Result<()> {
     let payload = serde_json::to_vec(&writable_ruleset_body(body))?;
     let out = exec::run_with_stdin(
         "gh",

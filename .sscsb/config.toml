@@ -160,6 +160,12 @@ enabled = true
 [controls.octo-sts]
 enabled = true
 
+# Release credentials limited to protected refs: the release environment admits only
+# refs a pushed branch cannot match, release secrets live in it rather than at repo or
+# org level, and a tag ruleset guards `v*` tags.
+[controls.release-secrets]
+enabled = true
+
 # Harden-Runner: StepSecurity Harden-Runner egress/tamper monitoring in every workflow
 [controls.harden-runner]
 enabled = true

@@ -93,6 +93,10 @@ jobs:
     name: checksum, attest & sign
     needs: build
     runs-on: ubuntu-latest
+    # The signing identity is only reachable through the `release`
+    # environment, so its deployment rules decide which refs may sign. Allow
+    # the `v*` release tags there and nothing a contributor can push.
+    environment: release
     permissions:
       contents: read
       id-token: write # keyless signing + attestation (Fulcio/Sigstore OIDC)
@@ -327,6 +331,7 @@ jobs:
     name: publish immutable release
     needs: [release, provenance, gate] # the gate: publish is unreachable unless verify succeeded
     runs-on: ubuntu-latest
+    environment: release
     permissions:
       contents: write # create/publish the release + upload assets to the draft
     env:
