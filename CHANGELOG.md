@@ -14,6 +14,11 @@ versions.
   private cache and exact official release SHA-256 hashes. Added
   `sscsb tools sync`, three opt-out channels, and a separate SSCSB command
   and CI report for reviewing pin bumps. See [tool bootstrapping](docs/tool-bootstrap.md).
+- Renovate now waits until a release is 3 days old before proposing a
+  non-security update, and `sscsb verify` reports `renovate` as degraded
+  without that wait unless `require_release_age = false` is set. The tool-pin
+  proposer holds releases younger than 7 days, or with no publication time.
+  See [phase 2](docs/phase-2.md#scorecard-and-renovate).
 
 ### Changed
 
