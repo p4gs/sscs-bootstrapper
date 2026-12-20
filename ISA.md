@@ -813,3 +813,10 @@ settings, by design).
   placeholder (downstream builds are language-specific). FOLLOW-UP (TF-IMMUT-GUARD):
   `sscsb` could warn when release-immutability is enabled alongside a superseded
   modular control, enforcing the mutual exclusivity in-tool.
+- [ ] ISC-162: This repo sets `[controls.socket-firewall-ci] enabled = true`
+  explicitly in `.sscsb/config.toml` (commit 3490caa). The PR gate
+  (`sscsb-sfw-gate.yml`) runs the released sscsb v0.5.0, where
+  socket-firewall-ci is off by default, so without the explicit setting the gate
+  reported the control disabled and failed PR 95. Setting it lets v0.5.0
+  verify the control. Probe: PR 95's "sscsb socket-firewall-ci gate" check
+  passes on the pushed head. Open until that check is green.
