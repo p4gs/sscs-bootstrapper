@@ -2,6 +2,9 @@
 // - pins GitHub Actions to full commit SHAs and keeps them updated
 // - opens fix PRs for OSV-known vulnerabilities
 // - weekly lockfile maintenance keeps transitive deps patched
+// - holds every non-security update until the release is 3 days old, so a
+//   release signed with stolen keys is usually caught before an update PR
+//   proposes it (security fixes and lockfile maintenance are not held)
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": [
@@ -9,14 +12,23 @@
     "helpers:pinGitHubActionDigestsToSemver",
     "security:openssf-scorecard"
   ],
+  "minimumReleaseAge": "3 days",
+  // Keep the update branch pending until the wait is over, and open no PR
+  // before that. CI runs on pull_request, so the release-age check alone has
+  // to be able to turn a Renovate branch green.
+  "internalChecksFilter": "strict",
+  "prCreation": "not-pending",
+  "internalChecksAsSuccess": true,
   "osvVulnerabilityAlerts": true,
   "dependencyDashboardOSVVulnerabilitySummary": "all",
   "lockFileMaintenance": {
     "enabled": true,
-    "schedule": ["before 3am on monday"]
+    "schedule": ["before 3am on monday"],
+    "minimumReleaseAge": null
   },
   "vulnerabilityAlerts": {
-    "labels": ["security"]
+    "labels": ["security"],
+    "minimumReleaseAge": null
   },
   "prConcurrentLimit": 5
 }

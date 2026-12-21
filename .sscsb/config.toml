@@ -72,9 +72,10 @@ fail_on = "high"
 [controls.scorecard]
 enabled = true
 
-# Renovate onboarding: Automated dependency updates with digest pinning + lockfile maintenance
+# Renovate onboarding: Automated dependency updates with digest pinning, lockfile maintenance and a release-age wait
 [controls.renovate]
 enabled = true
+require_release_age = true
 
 # Package trust gate: Existence validation, human approval for new packages, typosquat heuristics, lockfile-exact installs
 [controls.package-trust]

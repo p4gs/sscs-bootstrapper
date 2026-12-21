@@ -22,6 +22,11 @@ struct Release {
     tag_name: String,
     draft: bool,
     prerelease: bool,
+    /// When GitHub published the release. Absent on drafts, and on any
+    /// response that is not what it claims to be — either way the candidate
+    /// is held, because its age cannot be shown.
+    #[serde(default)]
+    published_at: Option<String>,
     assets: Vec<ReleaseAsset>,
 }
 
@@ -337,12 +342,49 @@ fn propose_target(
     out
 }
 
+/// How long a release must have been public before it is proposed as a pin.
+///
+/// A release signed with stolen keys is usually spotted, and pulled, within
+/// days. sscsb's own pins are installed by default on every bootstrapped
+/// machine, so they wait longer than the 3 days the Renovate template uses.
+/// The review workflow runs weekly, so this delays a pin by one run at most.
+const MIN_RELEASE_AGE_DAYS: i64 = 7;
+
 fn proposal(spec: &tools::ToolSpec, agent: &ureq::Agent) -> Proposal {
-    proposal_with_fetch(spec, |url, limit, accept| fetch(agent, url, limit, accept))
+    proposal_with_fetch(spec, jiff::Timestamp::now(), |url, limit, accept| {
+        fetch(agent, url, limit, accept)
+    })
+}
+
+/// `Some(note)` when the release is too new (or its age unknown) to propose.
+fn release_age_hold(release: &Release, now: jiff::Timestamp) -> Option<(&'static str, String)> {
+    let Some(published) = release
+        .published_at
+        .as_deref()
+        .and_then(|t| t.parse::<jiff::Timestamp>().ok())
+    else {
+        return Some((
+            "release_age_unknown",
+            "GitHub reported no usable publish time for this release, so its age cannot be \
+             shown; held until it can."
+                .into(),
+        ));
+    };
+    let ready = published + jiff::SignedDuration::from_hours(24 * MIN_RELEASE_AGE_DAYS);
+    (ready > now).then(|| {
+        (
+            "release_too_new",
+            format!(
+                "Published {published}; held until {ready}, {MIN_RELEASE_AGE_DAYS} days after \
+                 release, so a bad release has time to be spotted and pulled first."
+            ),
+        )
+    })
 }
 
 fn proposal_with_fetch(
     spec: &tools::ToolSpec,
+    now: jiff::Timestamp,
     fetch_public: impl Fn(&str, u64, &str) -> Result<Vec<u8>>,
 ) -> Proposal {
     let mut item = Proposal {
@@ -394,6 +436,11 @@ fn proposal_with_fetch(
             } else {
                 "downgrade_rejected"
             };
+            return Ok(());
+        }
+        if let Some((status, note)) = release_age_hold(&release, now) {
+            item.status = status;
+            item.note = Some(note);
             return Ok(());
         }
         let assets = coherent_assets(&release)?;
@@ -499,6 +546,42 @@ pub fn propose(tool: Option<&str>) -> Result<()> {
 mod tests {
     use super::*;
 
+    fn fixture_now() -> jiff::Timestamp {
+        "2026-12-01T00:00:00Z".parse().unwrap()
+    }
+
+    #[test]
+    fn new_or_undated_releases_are_held_before_any_asset_is_fetched() {
+        let spec = tools::spec("gitleaks").unwrap();
+        for (published, expected) in [
+            (Some("2026-11-30T00:00:00Z"), "release_too_new"),
+            (Some("2026-11-24T01:00:00Z"), "release_too_new"),
+            (None, "release_age_unknown"),
+            (Some("not a time"), "release_age_unknown"),
+        ] {
+            let mut release = serde_json::json!({
+                "tag_name": "v99.0.0",
+                "draft": false,
+                "prerelease": false,
+                "assets": [],
+            });
+            if let Some(p) = published {
+                release["published_at"] = serde_json::json!(p);
+            }
+            let report = proposal_with_fetch(spec, fixture_now(), |url, _, _| {
+                assert_eq!(
+                    url, "https://api.github.com/repos/gitleaks/gitleaks/releases/latest",
+                    "a held release must not fetch its assets"
+                );
+                Ok(serde_json::to_vec(&release)?)
+            });
+            assert_eq!(report.status, expected, "{published:?}");
+            assert_eq!(report.candidate_version.as_deref(), Some("99.0.0"));
+            assert!(report.targets.is_empty());
+            assert!(report.note.is_some());
+        }
+    }
+
     const GOOD: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const BAD: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
@@ -572,6 +655,7 @@ mod tests {
             tag_name: "v9.0.0".into(),
             draft: false,
             prerelease: false,
+            published_at: None,
             assets: vec![ReleaseAsset {
                 name: name.clone(),
                 id: 52,
@@ -630,7 +714,7 @@ mod tests {
                 "prerelease": prerelease,
                 "assets": [],
             });
-            let report = proposal_with_fetch(spec, |url, _, _| {
+            let report = proposal_with_fetch(spec, fixture_now(), |url, _, _| {
                 assert_eq!(
                     url,
                     "https://api.github.com/repos/gitleaks/gitleaks/releases/latest"
@@ -640,7 +724,9 @@ mod tests {
             assert_eq!(report.status, expected);
             assert!(report.targets.is_empty());
         }
-        let report = proposal_with_fetch(spec, |_, _, _| bail!("fixture network disabled"));
+        let report = proposal_with_fetch(spec, fixture_now(), |_, _, _| {
+            bail!("fixture network disabled")
+        });
         assert_eq!(report.status, "discovery_failed");
         assert!(report.targets.is_empty());
     }
@@ -685,9 +771,10 @@ mod tests {
                 "tag_name": tag,
                 "draft": false,
                 "prerelease": false,
+                "published_at": "2026-11-01T12:00:00Z",
                 "assets": assets,
             });
-            let report = proposal_with_fetch(spec, |url, _, _| {
+            let report = proposal_with_fetch(spec, fixture_now(), |url, _, _| {
                 if url == "https://api.github.com/repos/gitleaks/gitleaks/releases/latest" {
                     Ok(serde_json::to_vec(&release)?)
                 } else {

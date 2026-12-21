@@ -9,7 +9,7 @@ the question the AI era added — *is this package even real?*
 | `sbom` | CycloneDX (default) or SPDX SBOM | Syft | on |
 | `vuln-scan` | Vulnerabilities, secrets, misconfigurations | Trivy + OSV-Scanner V2 | on |
 | `scorecard` | Scores the repository's own security posture | Scorecard (CI) | on |
-| `renovate` | Dependency updates, digest-pinned, lockfile maintenance | Renovate | on |
+| `renovate` | Dependency updates, digest-pinned, lockfile maintenance, 3-day release-age wait | Renovate | on |
 | `package-trust` | Existence checks, typosquat heuristics, human approval | (native) | on |
 | `bumblebee` | Known-compromised packages, MCP servers, extensions and agent skills present on the endpoint | Bumblebee | off |
 | `grype` | SBOM-first vulnerability scanning | Grype | off |
@@ -313,6 +313,27 @@ view of everything the other phases do from the inside.
 - `osvVulnerabilityAlerts` — vulnerability-driven updates from OSV.
 - `lockFileMaintenance` — keeps the lockfile fresh, which is what makes
   lockfile-exact scanning meaningful.
+- `minimumReleaseAge: "3 days"` — Renovate holds every non-security update
+  until the release has been public for three days. A release signed with
+  stolen maintainer keys is usually spotted and pulled within that window, so
+  the update PR never proposes it. `internalChecksFilter: "strict"` and
+  `prCreation: "not-pending"` keep the branch pending, with no PR, until the
+  wait is over; `internalChecksAsSuccess` lets that age check alone turn the
+  branch green, because CI runs on `pull_request`. Vulnerability fixes and
+  lockfile maintenance set `minimumReleaseAge: null` and are not held.
+
+`sscsb verify` reports `renovate` as degraded when the config has no
+release-age wait, or one of zero. A repository that accepts that risk can say
+so:
+
+```toml
+[controls.renovate]
+require_release_age = false
+```
+
+The wait only delays an update; it does not judge it. A compromise that stays
+unnoticed for longer than three days still arrives, so the wait complements
+signature and provenance checks rather than replacing them.
 
 ## Endpoint exposure — the machine, not the repository
 
