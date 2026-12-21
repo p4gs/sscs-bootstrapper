@@ -5,6 +5,8 @@
 // - holds every non-security update until the release is 3 days old, so a
 //   release signed with stolen keys is usually caught before an update PR
 //   proposes it (security fixes and lockfile maintenance are not held)
+// - pins Terraform/OpenTofu providers and modules to one release and updates
+//   .terraform.lock.hcl in the same PR
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": [
@@ -30,5 +32,14 @@
     "labels": ["security"],
     "minimumReleaseAge": null
   },
+  // Terraform and OpenTofu: replace ranges with one release, and group
+  // provider and module updates so the lock file moves in one reviewed PR.
+  "packageRules": [
+    {
+      "matchManagers": ["terraform"],
+      "rangeStrategy": "pin",
+      "groupName": "Terraform providers and modules"
+    }
+  ],
   "prConcurrentLimit": 5
 }

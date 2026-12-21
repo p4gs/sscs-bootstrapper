@@ -15,12 +15,19 @@
 //! not to a hash is `Warn`: it names one release, which is a real decision,
 //! and hash pinning is the stricter form the message asks for. Only `Error`
 //! fails the control.
+//!
+//! Terraform and OpenTofu (see [`crate::pinning_terraform`]) are the exception to that
+//! policy: their findings are advisory and make the control `Degraded`, so a
+//! repository that passed before those inputs were checked does not start
+//! failing on upgrade.
 
 use crate::audit::{jobs, steps, Finding, Severity};
 use crate::context::Ctx;
 use crate::controls::{Outcome, VerifyResult};
 use crate::index_file::{self, Entries};
+use crate::pinning_terraform as terraform;
 use anyhow::Result;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 /// Verification steps that, appearing anywhere in the same script as a
@@ -316,7 +323,20 @@ fn audit_install(file: &str, context: &str, line: &str, findings: &mut Vec<Findi
 }
 
 /// Workflow and composite-action `run:` bodies.
+#[cfg(test)]
 fn audit_yaml_runs(file: &str, text: &str, composite: bool, findings: &mut Vec<Finding>) {
+    audit_yaml_runs_with(file, text, composite, findings, &mut |_, _| {});
+}
+
+/// [`audit_yaml_runs`], also handing each `run:` body and its context to
+/// `each_run` (the Terraform init check reads the same steps).
+fn audit_yaml_runs_with(
+    file: &str,
+    text: &str,
+    composite: bool,
+    findings: &mut Vec<Finding>,
+    each_run: &mut dyn FnMut(&str, &str),
+) {
     let Ok(docs) = crate::audit::parse_workflow_yaml(text) else {
         findings.push(Finding::new(
             Severity::Error,
@@ -330,7 +350,9 @@ fn audit_yaml_runs(file: &str, text: &str, composite: bool, findings: &mut Vec<F
             if let Some(list) = doc["runs"]["steps"].as_vec() {
                 for (i, step) in list.iter().enumerate() {
                     if let Some(run) = step["run"].as_str() {
-                        audit_shell(file, &format!("step {}", step_name(step, i)), run, findings);
+                        let context = format!("step {}", step_name(step, i));
+                        audit_shell(file, &context, run, findings);
+                        each_run(&context, run);
                     }
                 }
             }
@@ -338,12 +360,9 @@ fn audit_yaml_runs(file: &str, text: &str, composite: bool, findings: &mut Vec<F
             for (job, jdoc) in jobs(doc) {
                 for (i, step) in steps(jdoc).into_iter().enumerate() {
                     if let Some(run) = step["run"].as_str() {
-                        audit_shell(
-                            file,
-                            &format!("job `{job}` step {}", step_name(step, i)),
-                            run,
-                            findings,
-                        );
+                        let context = format!("job `{job}` step {}", step_name(step, i));
+                        audit_shell(file, &context, run, findings);
+                        each_run(&context, run);
                     }
                 }
             }
@@ -528,10 +547,15 @@ fn require_lockfile(
     }
 }
 
-#[derive(Default)]
-struct PinningReport {
-    findings: Vec<Finding>,
-    info: Vec<String>,
+/// What one pass over the tracked inputs found.
+#[derive(Default, Debug)]
+pub struct PinningReport {
+    /// `Error` fails the control; `Warn` is reported and passes.
+    pub findings: Vec<Finding>,
+    /// Terraform and OpenTofu findings: reported, and the control is
+    /// `Degraded` rather than `Fail`.
+    pub advisory: Vec<Finding>,
+    pub info: Vec<String>,
 }
 
 impl PinningReport {
@@ -546,30 +570,109 @@ impl PinningReport {
     }
 }
 
-fn audit_file(ctx: &Ctx, tracked: &Entries, path: &str, text: &str, report: &mut PinningReport) {
+fn audit_file(
+    ctx: &Ctx,
+    tracked: &Entries,
+    path: &str,
+    text: &str,
+    report: &mut PinningReport,
+) -> Option<terraform::TfFile> {
     let name = basename(path);
     if is_dockerfile(name) {
         audit_dockerfile(path, text, &mut report.findings);
         audit_dockerfile_runs(path, text, &mut report.findings);
-    } else if is_workflow(path) {
-        audit_yaml_runs(path, text, false, &mut report.findings);
-    } else if is_composite_action(path) {
-        audit_yaml_runs(path, text, true, &mut report.findings);
+    } else if is_workflow(path) || is_composite_action(path) {
+        let PinningReport {
+            findings,
+            advisory,
+            info,
+        } = report;
+        audit_yaml_runs_with(
+            path,
+            text,
+            is_composite_action(path) && !is_workflow(path),
+            findings,
+            &mut |context, run| terraform::audit_init(path, context, run, true, advisory, info),
+        );
     } else if is_shell_script(name) {
         audit_shell(path, "script", text, &mut report.findings);
+        terraform::audit_init(
+            path,
+            "script",
+            text,
+            false,
+            &mut report.advisory,
+            &mut report.info,
+        );
     } else if name.starts_with("requirements") && name.ends_with(".txt") {
         audit_requirements(path, text, &mut report.findings);
+    } else if terraform::is_terraform(path) {
+        return Some(terraform::scan_file(path, text, &mut report.advisory));
     }
     if let Some((manifest, locks)) = MANIFEST_LOCKS.iter().find(|(m, _)| name == *m) {
         require_lockfile(ctx, tracked, path, manifest, locks, text, report);
+    }
+    None
+}
+
+/// Every Terraform root module needs a committed `.terraform.lock.hcl`. A
+/// root module is a directory that declares `required_providers`, a
+/// `backend` or a `cloud` block, and that no other module uses as a local
+/// source (a child module is locked by the root that calls it).
+fn require_terraform_locks(
+    ctx: &Ctx,
+    tracked: &Entries,
+    files: &BTreeMap<String, terraform::TfFile>,
+    report: &mut PinningReport,
+) {
+    let mut candidates = BTreeSet::new();
+    let mut sourced = BTreeSet::new();
+    for (path, tf) in files {
+        if tf.root_candidate {
+            candidates.insert(terraform::dir_of(path).to_string());
+        }
+        sourced.extend(tf.local_sources.iter().cloned());
+    }
+    for dir in candidates.difference(&sourced) {
+        let lock = format!("{dir}{}", terraform::LOCK_FILE);
+        let shown = if dir.is_empty() {
+            "."
+        } else {
+            dir.trim_end_matches('/')
+        };
+        let Some(entry) = tracked.get(&lock) else {
+            report.advisory.push(Finding::new(
+                Severity::Warn,
+                &lock,
+                format!(
+                    "Terraform root module `{shown}` has no committed `{}` — every `init` \
+                     resolves providers afresh; run `terraform init` and commit the lock file",
+                    terraform::LOCK_FILE
+                ),
+            ));
+            continue;
+        };
+        let readable = entry.may_open_worktree_path()
+            && crate::repo_file::read(&ctx.root, Path::new(&lock)).is_ok_and(|b| b.is_some());
+        match entry.text(&ctx.root) {
+            Ok(text) if readable => report.info.extend(terraform::lock_notes(&lock, &text)),
+            _ => report.advisory.push(Finding::new(
+                Severity::Warn,
+                &lock,
+                "lock file is not a readable regular file in both the Git index and worktree; \
+                 it was not assessed"
+                    .into(),
+            )),
+        }
     }
 }
 
 /// Audit both the exact stage-0 snapshot and corresponding current files.
 /// An unreadable blob/checkout is a finding, but does not hide other results.
-pub fn audit_repo(ctx: &Ctx) -> Result<(Vec<Finding>, Vec<String>)> {
+pub fn audit_repo(ctx: &Ctx) -> Result<PinningReport> {
     let tracked = index_file::index(&ctx.root)?;
     let mut report = PinningReport::default();
+    let mut terraform_files = BTreeMap::new();
     for (path, entry) in &tracked {
         let name = basename(path);
         let manifest = MANIFEST_LOCKS
@@ -580,6 +683,7 @@ pub fn audit_repo(ctx: &Ctx) -> Result<(Vec<Finding>, Vec<String>)> {
             || is_composite_action(path)
             || is_shell_script(name)
             || (name.starts_with("requirements") && name.ends_with(".txt"))
+            || terraform::is_terraform(path)
             || manifest)
         {
             continue;
@@ -591,7 +695,11 @@ pub fn audit_repo(ctx: &Ctx) -> Result<(Vec<Finding>, Vec<String>)> {
             .transpose()
             .map(Option::flatten);
         match &indexed {
-            Ok(text) => audit_file(ctx, &tracked, path, text, &mut report),
+            Ok(text) => {
+                if let Some(tf) = audit_file(ctx, &tracked, path, text, &mut report) {
+                    terraform_files.insert(path.clone(), tf);
+                }
+            }
             Err(_) => report.unavailable(path, "the Git index"),
         }
         match local {
@@ -601,21 +709,26 @@ pub fn audit_repo(ctx: &Ctx) -> Result<(Vec<Finding>, Vec<String>)> {
                     "{path}: also assessed current worktree bytes (not the indexed snapshot)"
                 ));
                 let start = report.findings.len();
+                let start_advisory = report.advisory.len();
                 audit_file(ctx, &tracked, path, &text, &mut report);
-                for finding in &mut report.findings[start..] {
+                for finding in report.findings[start..]
+                    .iter_mut()
+                    .chain(report.advisory[start_advisory..].iter_mut())
+                {
                     finding.message = format!("worktree: {}", finding.message);
                 }
             }
             _ => report.unavailable(path, "the worktree"),
         }
     }
-    Ok((report.findings, report.info))
+    require_terraform_locks(ctx, &tracked, &terraform_files, &mut report);
+    Ok(report)
 }
 
 /// `verify dependency-pinning`.
 pub fn verify_dependency_pinning(ctx: &Ctx) -> VerifyResult {
     let id = "dependency-pinning";
-    let (findings, info) = match audit_repo(ctx) {
+    let report = match audit_repo(ctx) {
         Ok(r) => r,
         Err(err) => {
             return VerifyResult::degraded(
@@ -625,24 +738,24 @@ pub fn verify_dependency_pinning(ctx: &Ctx) -> VerifyResult {
             );
         }
     };
-    let mut messages: Vec<String> = findings
+    let label = |f: &Finding, level: &str| format!("[{level}] {}: {}", f.file, f.message);
+    let mut messages: Vec<String> = report
+        .findings
         .iter()
-        .map(|f| {
-            format!(
-                "[{}] {}: {}",
-                severity_label(&f.severity),
-                f.file,
-                f.message
-            )
-        })
+        .map(|f| label(f, severity_label(&f.severity)))
         .collect();
-    messages.extend(info.iter().map(|i| format!("[info] {i}")));
-    let errors = findings
+    messages.extend(report.advisory.iter().map(|f| label(f, "degraded")));
+    messages.extend(report.info.iter().map(|i| format!("[info] {i}")));
+    let errors = report
+        .findings
         .iter()
         .filter(|f| f.severity == Severity::Error)
         .count();
     if errors > 0 {
         return VerifyResult::new(id, Outcome::Fail, messages);
+    }
+    if !report.advisory.is_empty() {
+        return VerifyResult::degraded(id, "advisory", messages);
     }
     if messages.is_empty() {
         messages.push(
@@ -834,7 +947,9 @@ mod tests {
                 "[package]\nname = \"x-fuzz\"\n\n[package.metadata]\ncargo-fuzz = true\n",
             ),
         ]);
-        let (f, info) = audit_repo(&ctx).unwrap();
+        let PinningReport {
+            findings: f, info, ..
+        } = audit_repo(&ctx).unwrap();
         let named: Vec<&str> = f.iter().map(|x| x.file.as_str()).collect();
         assert_eq!(errors(&f), 5, "{named:?}");
         for m in [
@@ -863,7 +978,9 @@ mod tests {
             ("pyproject.toml", "[project]\n"),
             ("uv.lock", ""),
         ]);
-        let (f, info) = audit_repo(&ctx).unwrap();
+        let PinningReport {
+            findings: f, info, ..
+        } = audit_repo(&ctx).unwrap();
         assert!(f.is_empty() && info.is_empty(), "{f:?}");
     }
 
@@ -975,6 +1092,127 @@ mod tests {
         let r = verify_dependency_pinning(&ctx);
         assert_eq!(r.outcome, Outcome::Fail, "{:?}", r.messages);
         assert!(r.messages[0].contains("action.yml: step `fetch`"));
+    }
+
+    const TF_ROOT: &str = r#"
+terraform {
+  required_providers {
+    aws = { source = "hashicorp/aws", version = "5.31.0" }
+  }
+}
+module "net" {
+  source = "../../modules/net"
+}
+"#;
+    const TF_CHILD: &str = r#"
+terraform {
+  required_providers {
+    aws = { source = "hashicorp/aws", version = "5.31.0" }
+  }
+}
+"#;
+    const TF_LOCK: &str = r#"
+provider "registry.terraform.io/hashicorp/aws" {
+  version     = "5.31.0"
+  constraints = "5.31.0"
+  hashes = [
+    "h1:linux=",
+    "h1:darwin=",
+    "zh:0123",
+  ]
+}
+"#;
+
+    /// A pinned root module with a multi-platform lock passes; the child
+    /// module it sources needs no lock of its own; `.terraform/` copies of
+    /// other people's modules are not read.
+    #[test]
+    fn a_locked_and_pinned_terraform_root_passes() {
+        let (_d, ctx) = repo_with(&[
+            ("envs/prod/main.tf", TF_ROOT),
+            ("envs/prod/.terraform.lock.hcl", TF_LOCK),
+            ("modules/net/versions.tf", TF_CHILD),
+            (
+                "envs/prod/.terraform/modules/x/main.tf",
+                "module \"y\" {\n  source = \"a/b/c\"\n}\n",
+            ),
+        ]);
+        let r = verify_dependency_pinning(&ctx);
+        assert_eq!(r.outcome, Outcome::Pass, "{:?}", r.messages);
+        assert!(r.messages[0].contains("lockfiles committed"));
+    }
+
+    /// No lock, a provider range and `init -upgrade` in CI each degrade the
+    /// control; none of them fails it.
+    #[test]
+    fn terraform_gaps_degrade_the_control_without_failing_it() {
+        let (_d, ctx) = repo_with(&[
+            ("envs/prod/main.tf", &TF_ROOT.replace("\"5.31.0\"", "\"~> 5.0\"")),
+            ("modules/net/versions.tf", TF_CHILD),
+            (
+                ".github/workflows/tf.yml",
+                "on: push\njobs:\n  plan:\n    runs-on: ubuntu-latest\n    steps:\n      - name: init\n        run: terraform -chdir=envs/prod init -upgrade\n",
+            ),
+        ]);
+        let r = verify_dependency_pinning(&ctx);
+        assert_eq!(r.outcome, Outcome::Degraded, "{:?}", r.messages);
+        assert_eq!(r.degraded_reason, Some("advisory"));
+        let degraded: Vec<&String> = r
+            .messages
+            .iter()
+            .filter(|m| m.starts_with("[degraded]"))
+            .collect();
+        assert_eq!(degraded.len(), 3, "{:?}", r.messages);
+        assert!(r.messages.iter().any(|m| m.contains(
+            "envs/prod/.terraform.lock.hcl: Terraform root module `envs/prod` has no committed"
+        )));
+        assert!(r
+            .messages
+            .iter()
+            .any(|m| m.contains("`aws` allows a range")));
+        assert!(r
+            .messages
+            .iter()
+            .any(|m| m.contains("job `plan` step `init`: `terraform init -upgrade`")));
+        assert!(
+            !r.messages
+                .iter()
+                .any(|m| m.contains("modules/net/.terraform.lock.hcl")),
+            "a sourced child module is locked by its root"
+        );
+
+        // An Error elsewhere still fails the control.
+        let (_d, ctx) = repo_with(&[("main.tf", TF_CHILD), ("Dockerfile", "FROM alpine:3.19\n")]);
+        let r = verify_dependency_pinning(&ctx);
+        assert_eq!(r.outcome, Outcome::Fail, "{:?}", r.messages);
+        assert!(r
+            .messages
+            .iter()
+            .any(|m| m.starts_with("[degraded] .terraform.lock.hcl")));
+    }
+
+    /// A single-platform lock and a CI init without `-lockfile=readonly` are
+    /// notes only.
+    #[test]
+    fn a_thin_lock_and_a_writable_ci_init_are_notes() {
+        let thin = TF_LOCK.replace("    \"h1:darwin=\",\n", "");
+        let (_d, ctx) = repo_with(&[
+            ("main.tf", TF_CHILD),
+            (".terraform.lock.hcl", &thin),
+            (
+                ".github/workflows/tf.yml",
+                "on: push\njobs:\n  plan:\n    runs-on: ubuntu-latest\n    steps:\n      - run: terraform init -input=false\n      - run: terraform init -lockfile=readonly\n",
+            ),
+        ]);
+        let r = verify_dependency_pinning(&ctx);
+        assert_eq!(r.outcome, Outcome::Pass, "{:?}", r.messages);
+        assert_eq!(r.messages.len(), 2, "{:?}", r.messages);
+        assert!(r.messages.iter().all(|m| m.starts_with("[info]")));
+        assert!(r.messages.iter().any(|m| m.contains("one platform only")));
+        assert!(r
+            .messages
+            .iter()
+            .any(|m| m.contains("step #1: `terraform init` without `-lockfile=readonly`")));
     }
 
     #[test]
