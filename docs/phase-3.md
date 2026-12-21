@@ -773,6 +773,24 @@ token whose `sub` is `repo:OWNER/REPO:environment:release` instead of
 registry trust policy keyed on the `ref:` form of `sub` must be updated to the
 `environment:` form.
 
+### The tag is reviewed history
+
+Limiting the environment to `v*` tags moves the question to the tag: anyone
+who can push a tag chooses what gets signed. So `release.yml` starts with a
+`tag-check` job, and the signing job waits on it. It fails the release when:
+
+- the tag is lightweight (set `REQUIRE_ANNOTATED_TAG: "false"` in its
+  `release-branches` customize region to allow that);
+- the tag no longer points at the commit that triggered the run;
+- that commit is not on the default branch, or on a branch named in
+  `RELEASE_BRANCHES` in the same region;
+- `CHANGELOG.md` exists and has no heading for the version, or the root
+  `Cargo.toml`, `package.json` or `pyproject.toml` names a different version.
+
+`tag-check` holds read-only contents and nothing else, because it runs on
+whatever tag was pushed. The tag ruleset from `sscsb harden release-secrets`
+limits who can push one in the first place.
+
 The workflow audit backs this up from the other side: a job that reads a
 secret other than its own `GITHUB_TOKEN`, inherits every secret, or holds
 `id-token: write`, with no `environment:`, under a `pull_request` trigger or a

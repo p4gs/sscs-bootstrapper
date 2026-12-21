@@ -8979,6 +8979,50 @@ mod tests {
         );
     }
 
+    /// The tag is checked before anything can sign: `release` (the first job
+    /// that holds the OIDC identity) waits on `tag-check`, and `tag-check`
+    /// itself holds nothing worth stealing — read-only contents, no secret, no
+    /// OIDC token — because it runs on whatever tag was pushed.
+    #[test]
+    fn the_release_job_waits_on_a_tag_check_that_holds_no_credentials() {
+        let template = ARTIFACTS
+            .iter()
+            .find(|a| a.dest == ".github/workflows/release.yml")
+            .unwrap();
+        let docs = crate::audit::parse_workflow_yaml(template.content).unwrap();
+        let doc = &docs[0];
+        let needs: Vec<&str> = doc["jobs"]["release"]["needs"]
+            .as_vec()
+            .expect("release needs a list")
+            .iter()
+            .filter_map(|n| n.as_str())
+            .collect();
+        assert!(needs.contains(&"tag-check"), "{needs:?}");
+
+        let check = &doc["jobs"]["tag-check"];
+        assert!(check["environment"].is_badvalue(), "no environment needed");
+        let perms = check["permissions"]
+            .as_hash()
+            .expect("explicit permissions");
+        assert_eq!(perms.len(), 1, "{perms:?}");
+        assert_eq!(check["permissions"]["contents"].as_str(), Some("read"));
+        let text = template
+            .content
+            .split("\n  tag-check:\n")
+            .nth(1)
+            .and_then(|rest| rest.split("\n  # sscsb:customize-begin build").next())
+            .unwrap();
+        assert!(!text.contains("secrets."), "tag-check reads no secret");
+        for needle in [
+            "git merge-base --is-ancestor \"$GITHUB_SHA\"",
+            "REQUIRE_ANNOTATED_TAG: \"true\"",
+            "CHANGELOG.md has no heading",
+            "The tag moved",
+        ] {
+            assert!(text.contains(needle), "tag-check lost `{needle}`");
+        }
+    }
+
     // ───────────────── template ⇄ dogfood parity ─────────────────
 
     /// Remove every region between a `sscsb:customize-begin` line and its
@@ -9012,7 +9056,8 @@ mod tests {
     /// The release pipeline this repository RUNS is the one the templates
     /// SHIP: `.github/workflows/release.yml` and `deploy-gate.yml` are the
     /// rendered templates, byte for byte, outside the marked
-    /// repository-specific regions — the build fan-out (a Rust matrix here,
+    /// repository-specific regions — the branches a release tag may sit on,
+    /// the build fan-out (a Rust matrix here,
     /// `git archive` in the template), the artifact-count assertion that
     /// depends on it, and the extra-assets slot (this repository stages its
     /// own agent skill there; the template leaves it empty, because SKILL.md
@@ -9024,7 +9069,7 @@ mod tests {
     fn dogfood_release_workflows_are_the_rendered_templates() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         for (dest, regions) in [
-            (".github/workflows/release.yml", 3),
+            (".github/workflows/release.yml", 4),
             (".github/workflows/deploy-gate.yml", 0),
         ] {
             let template = ARTIFACTS.iter().find(|a| a.dest == dest).unwrap();

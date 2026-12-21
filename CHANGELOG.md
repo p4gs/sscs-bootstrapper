@@ -26,6 +26,13 @@ versions.
   the tag ruleset. See [Phase 3](docs/phase-3.md#release-credentials-limited-to-protected-refs).
 - Workflow audit warns about a job that reads release credentials with no
   `environment:` when a `pull_request` or any-branch `push` trigger runs it.
+- `release.yml` starts with a `tag-check` job that the signing job waits on:
+  the tag must be annotated, still point at the triggering commit, sit on the
+  default branch (or a listed release branch), and match the version in
+  `CHANGELOG.md` and the root manifest.
+- The tool-pin proposer holds a candidate whose release tag is not on the
+  upstream default branch, or cannot be traced there, and reports whether the
+  upstream release is immutable.
 
 ### Changed
 
