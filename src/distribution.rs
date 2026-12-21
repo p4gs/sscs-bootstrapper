@@ -891,7 +891,7 @@ pub fn install_templates(ctx: &Ctx, cfg: &Config) -> Result<Vec<String>> {
 /// Publishing does not only happen in the file sscsb installs — a repo that
 /// already had a `release.yml` doing `npm publish` is the interesting case, and
 /// a check that only looked at our own template would call it clean.
-fn workflow_files(root: &Path) -> Vec<(String, String)> {
+pub(crate) fn workflow_files(root: &Path) -> Vec<(String, String)> {
     let dir = root.join(".github/workflows");
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return Vec::new();
@@ -1392,31 +1392,12 @@ pub fn verify_trusted_publishing(ctx: &Ctx, cfg: &Config) -> VerifyResult {
         .control_opt_str("trusted-publishing", "environment")
         .unwrap_or_else(|| "release".to_string());
     let mut degraded_reason: Option<&'static str> = None;
-    match read_environment(ctx, cfg, &environment) {
-        EnvironmentRead::Unavailable(reason, why) => {
-            messages.push(format!("{environment} environment: {why}"));
-            outcome = outcome.weakest(Outcome::Degraded);
-            degraded_reason = Some(reason);
-        }
-        EnvironmentRead::Missing => {
-            messages.push(format!(
-                "no `{environment}` environment on the remote — the publish workflows name it, \
-                 so create it and add required reviewers plus a branch restriction; until then \
-                 anyone who can dispatch the workflow can publish"
-            ));
-            outcome = outcome.weakest(Outcome::Fail);
-        }
-        EnvironmentRead::Unprotected => {
-            messages.push(format!(
-                "`{environment}` environment exists but carries no protection rules — add \
-                 required reviewers, a wait timer, or a deployment-branch restriction, or the \
-                 environment is a label rather than a gate"
-            ));
-            outcome = outcome.weakest(Outcome::Fail);
-        }
-        EnvironmentRead::Protected(rules) => {
-            messages.push(format!("`{environment}` environment protected: {rules} ✓"));
-        }
+    let (verdict, reason, line) =
+        environment_verdict(&environment, read_environment(ctx, cfg, &environment));
+    messages.push(line);
+    outcome = outcome.weakest(verdict);
+    if reason.is_some() {
+        degraded_reason = reason;
     }
     // The only way this control degrades is an environment read that could not
     // be performed, and that read says which of the four reasons it was.
@@ -1428,7 +1409,17 @@ pub fn verify_trusted_publishing(ctx: &Ctx, cfg: &Config) -> VerifyResult {
     }
 }
 
-enum EnvironmentRead {
+/// What the environments API says about one environment, after every
+/// follow-up read its deployment-branch policy needs.
+///
+/// The question is not "does the environment have a rule" but "can a branch
+/// somebody just pushed reach what is behind it". Required reviewers and a
+/// wait timer slow a deployment down; only a deployment-branch policy decides
+/// which refs may enter at all. A bot or a contributor with write access that
+/// pushes `probe-1` with a workflow naming the environment must be turned away
+/// by the environment itself — that is the path the 2026 HashiCorp release-key
+/// theft took.
+pub(crate) enum EnvironmentRead {
     /// Could not look — tool, auth or remote missing. Carries the reason in
     /// [`crate::controls::DEGRADED_REASONS`] vocabulary alongside the prose, so
     /// a machine consumer can tell "the tool was absent" (committed evidence
@@ -1436,11 +1427,123 @@ enum EnvironmentRead {
     /// English sentence.
     Unavailable(&'static str, String),
     Missing,
+    /// No rules and no deployment-branch policy: a label, not a gate.
     Unprotected,
+    /// Reviewers and/or a wait timer, but any ref may request a deployment.
+    /// Carries the rules that do exist.
+    AnyRef(String),
+    /// `protected_branches: true`, but the repository has no protected branch.
+    /// GitHub then lets nothing deploy from a branch *and* says nothing about
+    /// it; sscsb reports it because the setting reads as a restriction while
+    /// restricting to an empty set the maintainer did not intend.
+    NoProtectedBranch,
+    /// Custom deployment rules, at least one of which a freshly pushed branch
+    /// or tag name can match. Carries the matching patterns.
+    OpenPattern(Vec<String>),
     Protected(String),
 }
 
-fn read_environment(ctx: &Ctx, cfg: &Config, environment: &str) -> EnvironmentRead {
+/// The names a probe would push. A deployment rule that matches either of
+/// them admits any branch or tag a write-access account can create.
+const PROBE_REF_NAMES: &[&str] = &["probe-1", "probe/1"];
+
+/// GitHub's deployment-rule globbing (Ruby `File.fnmatch` with
+/// `FNM_PATHNAME`): `*` stays inside one `/`-separated segment, `**` crosses
+/// them, `?` is one non-`/` character and `[...]` a character class.
+pub(crate) fn ref_glob_matches(pattern: &str, name: &str) -> bool {
+    fn go(p: &[char], n: &[char]) -> bool {
+        match p.first() {
+            None => n.is_empty(),
+            Some('*') if p.get(1) == Some(&'*') => {
+                let rest = &p[2..];
+                (0..=n.len()).any(|i| go(rest, &n[i..]))
+            }
+            Some('*') => {
+                let rest = &p[1..];
+                let mut i = 0;
+                loop {
+                    if go(rest, &n[i..]) {
+                        return true;
+                    }
+                    if i == n.len() || n[i] == '/' {
+                        return false;
+                    }
+                    i += 1;
+                }
+            }
+            Some('?') => n.first().is_some_and(|c| *c != '/') && go(&p[1..], &n[1..]),
+            Some('[') => {
+                let Some(close) = p.iter().skip(1).position(|c| *c == ']').map(|i| i + 1) else {
+                    return n.first() == Some(&'[') && go(&p[1..], &n[1..]);
+                };
+                let Some(c) = n.first() else {
+                    return false;
+                };
+                let mut class = &p[1..close];
+                let negate = matches!(class.first(), Some('!') | Some('^'));
+                if negate {
+                    class = &class[1..];
+                }
+                let mut hit = false;
+                let mut i = 0;
+                while i < class.len() {
+                    if i + 2 < class.len() && class[i + 1] == '-' {
+                        hit |= class[i] <= *c && *c <= class[i + 2];
+                        i += 3;
+                    } else {
+                        hit |= class[i] == *c;
+                        i += 1;
+                    }
+                }
+                hit != negate && *c != '/' && go(&p[close + 1..], &n[1..])
+            }
+            Some(lit) => n.first() == Some(lit) && go(&p[1..], &n[1..]),
+        }
+    }
+    let p: Vec<char> = pattern.chars().collect();
+    let n: Vec<char> = name.chars().collect();
+    go(&p, &n)
+}
+
+/// A deployment-rule pattern, bounded for echoing like [`safe_label`] but
+/// keeping the glob characters that make it a pattern.
+fn safe_pattern(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let ok = !trimmed.is_empty()
+        && trimmed.len() <= MAX_ECHOED
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._-@/*?[]!^".contains(c));
+    if ok {
+        trimmed.to_string()
+    } else {
+        "(unprintable)".to_string()
+    }
+}
+
+/// Which deployment-branch policy the environment record declares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BranchPolicy {
+    None,
+    ProtectedBranches,
+    Custom,
+}
+
+pub(crate) fn branch_policy(env: &serde_json::Value) -> BranchPolicy {
+    let policy = &env["deployment_branch_policy"];
+    if policy.is_null() || !policy.is_object() {
+        return BranchPolicy::None;
+    }
+    if policy["protected_branches"].as_bool() == Some(true) {
+        BranchPolicy::ProtectedBranches
+    } else if policy["custom_branch_policies"].as_bool() == Some(true) {
+        BranchPolicy::Custom
+    } else {
+        BranchPolicy::None
+    }
+}
+
+pub(crate) fn read_environment(ctx: &Ctx, cfg: &Config, environment: &str) -> EnvironmentRead {
     if exec::find_in_path("gh").is_none() {
         return EnvironmentRead::Unavailable(
             "tool-missing",
@@ -1458,23 +1561,14 @@ fn read_environment(ctx: &Ctx, cfg: &Config, environment: &str) -> EnvironmentRe
         );
     };
     let api = format!("repos/{slug}/environments/{environment}");
-    let out = match exec::run("gh", &["api", &api], Some(&ctx.root)) {
-        Ok(o) => o,
-        Err(err) => {
-            return EnvironmentRead::Unavailable(
-                "scan-error",
-                format!("not read — gh failed: {err:#}"),
-            )
-        }
-    };
-    if !out.success() {
-        let status = tool_failure(&out.stderr);
-        // GitHub answers 404 both for "no such environment" and for "your
-        // token cannot see environments". Those are opposite verdicts, so the
-        // ambiguous case must degrade rather than assert the environment is
-        // missing — a false Fail here would tell a maintainer to create an
-        // environment that already exists.
-        if status == "HTTP 404" {
+    let env = match gh_json(ctx, &api) {
+        Ok(v) => v,
+        Err(GhRead::NotFound(status)) => {
+            // GitHub answers 404 both for "no such environment" and for "your
+            // token cannot see environments". Those are opposite verdicts, so
+            // the ambiguous case must degrade rather than assert the
+            // environment is missing — a false Fail here would tell a
+            // maintainer to create an environment that already exists.
             return EnvironmentRead::Unavailable(
                 "no-access",
                 format!(
@@ -1484,26 +1578,112 @@ fn read_environment(ctx: &Ctx, cfg: &Config, environment: &str) -> EnvironmentRe
                 ),
             );
         }
-        return EnvironmentRead::Unavailable(
-            "scan-error",
-            format!("not read — GitHub answered {status} for `{api}`"),
-        );
-    }
-    let env: serde_json::Value = match serde_json::from_str(&out.stdout) {
-        Ok(v) => v,
-        Err(_) => {
-            return EnvironmentRead::Unavailable(
-                "scan-error",
-                format!("not read — `{api}` did not return JSON"),
-            )
-        }
+        Err(GhRead::Failed(reason, why)) => return EnvironmentRead::Unavailable(reason, why),
     };
-    classify_environment(&env)
+    let mut policies = None;
+    let mut protected_branch = None;
+    match branch_policy(&env) {
+        BranchPolicy::Custom => {
+            let api = format!(
+                "repos/{slug}/environments/{environment}/deployment-branch-policies?per_page=100"
+            );
+            match gh_json(ctx, &api) {
+                Ok(v) => policies = Some(v),
+                Err(GhRead::NotFound(status)) => {
+                    return EnvironmentRead::Unavailable(
+                        "no-access",
+                        format!("deployment rules not read — GitHub answered {status} for `{api}`"),
+                    )
+                }
+                Err(GhRead::Failed(reason, why)) => {
+                    return EnvironmentRead::Unavailable(reason, format!("deployment rules {why}"))
+                }
+            }
+        }
+        BranchPolicy::ProtectedBranches => {
+            let api = format!("repos/{slug}/branches?protected=true&per_page=1");
+            match gh_json(ctx, &api) {
+                Ok(v) => {
+                    protected_branch = Some(v.as_array().is_some_and(|a| !a.is_empty()));
+                }
+                Err(GhRead::NotFound(status)) => {
+                    return EnvironmentRead::Unavailable(
+                        "no-access",
+                        format!(
+                            "protected branches not read — GitHub answered {status} for `{api}`"
+                        ),
+                    )
+                }
+                Err(GhRead::Failed(reason, why)) => {
+                    return EnvironmentRead::Unavailable(
+                        reason,
+                        format!("protected branches {why}"),
+                    )
+                }
+            }
+        }
+        BranchPolicy::None => {}
+    }
+    classify_environment(&env, policies.as_ref(), protected_branch)
 }
 
-/// Pure classifier over the environments API payload, so the protection logic
-/// is testable without a network or a token.
-fn classify_environment(env: &serde_json::Value) -> EnvironmentRead {
+/// Why a `gh api` read produced no JSON.
+pub(crate) enum GhRead {
+    /// HTTP 404 — absent, or invisible to this token. The caller decides
+    /// which reading is honest for its endpoint.
+    NotFound(String),
+    /// Any other failure, with its [`crate::controls::DEGRADED_REASONS`]
+    /// reason and a sentence for the report.
+    Failed(&'static str, String),
+}
+
+/// One read-only `gh api` GET, parsed. Never writes: every verifier in this
+/// module only looks.
+pub(crate) fn gh_json(ctx: &Ctx, api: &str) -> Result<serde_json::Value, GhRead> {
+    let out = match exec::run("gh", &["api", api], Some(&ctx.root)) {
+        Ok(o) => o,
+        Err(err) => {
+            return Err(GhRead::Failed(
+                "scan-error",
+                format!("not read — gh failed: {err:#}"),
+            ))
+        }
+    };
+    if !out.success() {
+        let status = tool_failure(&out.stderr);
+        if status == "HTTP 404" {
+            return Err(GhRead::NotFound(status));
+        }
+        let reason = if status == "HTTP 403" || status == "HTTP 401" {
+            "no-access"
+        } else {
+            "scan-error"
+        };
+        return Err(GhRead::Failed(
+            reason,
+            format!("not read — GitHub answered {status} for `{api}`"),
+        ));
+    }
+    serde_json::from_str(&out.stdout).map_err(|_| {
+        GhRead::Failed(
+            "scan-error",
+            format!("not read — `{api}` did not return JSON"),
+        )
+    })
+}
+
+/// Pure classifier over the environments API payloads, so the protection
+/// logic is testable without a network or a token.
+///
+/// `policies` is the `deployment-branch-policies` list, needed only when the
+/// environment uses custom rules; `protected_branch_exists` is whether the
+/// repository has at least one protected branch, needed only when it uses
+/// `protected_branches`. A needed input that is absent degrades.
+pub(crate) fn classify_environment(
+    env: &serde_json::Value,
+    policies: Option<&serde_json::Value>,
+    protected_branch_exists: Option<bool>,
+) -> EnvironmentRead {
     if env.get("name").and_then(|n| n.as_str()).is_none() {
         return EnvironmentRead::Missing;
     }
@@ -1512,6 +1692,9 @@ fn classify_environment(env: &serde_json::Value) -> EnvironmentRead {
         .and_then(|r| r.as_array())
         .cloned()
         .unwrap_or_default();
+    // Reviewers and wait timers are worth naming, but they do not decide which
+    // refs may deploy — and GitHub only offers them on some plans for private
+    // repositories — so they describe the gate rather than make it one.
     let mut described = Vec::new();
     for rule in &rules {
         match rule.get("type").and_then(|t| t.as_str()) {
@@ -1527,7 +1710,8 @@ fn classify_environment(env: &serde_json::Value) -> EnvironmentRead {
                 let m = rule.get("wait_timer").and_then(|w| w.as_u64()).unwrap_or(0);
                 described.push(format!("{m}-minute wait timer"));
             }
-            Some("branch_policy") => described.push("deployment-branch policy".to_string()),
+            // The branch policy is read from `deployment_branch_policy` below.
+            Some("branch_policy") => {}
             // A rule type GitHub adds after this code was written is still
             // worth naming, but it arrives in a payload and ends up in a
             // published record, so it goes through the same bound as any
@@ -1536,18 +1720,140 @@ fn classify_environment(env: &serde_json::Value) -> EnvironmentRead {
             None => {}
         }
     }
-    // A branch policy can also be declared outside `protection_rules`.
-    if env
-        .get("deployment_branch_policy")
-        .is_some_and(|p| !p.is_null())
-        && !described.iter().any(|d| d.contains("branch"))
-    {
-        described.push("deployment-branch policy".to_string());
+    match branch_policy(env) {
+        BranchPolicy::None => {
+            if described.is_empty() {
+                EnvironmentRead::Unprotected
+            } else {
+                EnvironmentRead::AnyRef(described.join(", "))
+            }
+        }
+        BranchPolicy::ProtectedBranches => match protected_branch_exists {
+            None => EnvironmentRead::Unavailable(
+                "scan-error",
+                "protected branches not read — cannot tell whether `protected_branches` admits \
+                 any branch"
+                    .into(),
+            ),
+            Some(false) => EnvironmentRead::NoProtectedBranch,
+            Some(true) => {
+                described.insert(
+                    0,
+                    "deployment limited to protected branches (tags cannot deploy — a \
+                     tag-triggered release job needs custom rules with a `v*` tag rule)"
+                        .to_string(),
+                );
+                EnvironmentRead::Protected(described.join(", "))
+            }
+        },
+        BranchPolicy::Custom => {
+            let Some(list) = policies.and_then(|p| p["branch_policies"].as_array()) else {
+                return EnvironmentRead::Unavailable(
+                    "scan-error",
+                    "deployment rules not read — cannot tell which refs may deploy".into(),
+                );
+            };
+            if list.is_empty() {
+                // Custom rules with no rule in them admit nothing at all. That
+                // is closed, not open; say so rather than pass it silently.
+                described.insert(
+                    0,
+                    "custom deployment rules, none defined (nothing can deploy)".into(),
+                );
+                return EnvironmentRead::Protected(described.join(", "));
+            }
+            let mut open = Vec::new();
+            let mut names = Vec::new();
+            for policy in list {
+                let name = policy["name"].as_str().unwrap_or_default();
+                // The list response may omit `type`; a rule of unknown type is
+                // judged as both a branch and a tag rule, which is the
+                // stricter reading. Either way the probe names are the test.
+                let kind = match policy["type"].as_str() {
+                    Some("tag") => "tag",
+                    Some("branch") => "branch",
+                    _ => "branch or tag",
+                };
+                let label = format!("{kind} `{}`", safe_pattern(name));
+                if PROBE_REF_NAMES.iter().any(|n| ref_glob_matches(name, n)) {
+                    open.push(label);
+                } else {
+                    names.push(label);
+                }
+            }
+            if !open.is_empty() {
+                return EnvironmentRead::OpenPattern(open);
+            }
+            described.insert(0, format!("deployment limited to {}", names.join(", ")));
+            EnvironmentRead::Protected(described.join(", "))
+        }
     }
-    if described.is_empty() {
-        EnvironmentRead::Unprotected
-    } else {
-        EnvironmentRead::Protected(described.join(", "))
+}
+
+/// The report line and verdict for one environment read, shared by every
+/// control that gates on an environment.
+pub(crate) fn environment_verdict(
+    environment: &str,
+    read: EnvironmentRead,
+) -> (Outcome, Option<&'static str>, String) {
+    match read {
+        EnvironmentRead::Unavailable(reason, why) => (
+            Outcome::Degraded,
+            Some(reason),
+            format!("{environment} environment: {why}"),
+        ),
+        EnvironmentRead::Missing => (
+            Outcome::Fail,
+            None,
+            format!(
+                "no `{environment}` environment on the remote — the workflows name it, so create \
+                 it and limit its deployment branches and tags to the `v*` release tags; until \
+                 then anyone who can dispatch or push the workflow reaches its credentials"
+            ),
+        ),
+        EnvironmentRead::Unprotected => (
+            Outcome::Fail,
+            None,
+            format!(
+                "`{environment}` environment exists but carries no protection rules — limit its \
+                 deployment branches and tags to the `v*` release tags, or the environment is a \
+                 label rather than a gate"
+            ),
+        ),
+        EnvironmentRead::AnyRef(rules) => (
+            Outcome::Fail,
+            None,
+            format!(
+                "`{environment}` environment has {rules} but no deployment-branch policy — a \
+                 workflow on ANY pushed branch can request it and wait to receive its OIDC \
+                 identity and secrets; limit its deployment branches and tags to the `v*` \
+                 release tags (Settings → Environments → {environment})"
+            ),
+        ),
+        EnvironmentRead::NoProtectedBranch => (
+            Outcome::Fail,
+            None,
+            format!(
+                "`{environment}` environment deploys from protected branches only, and this \
+                 repository has none — protect the default branch, or switch the environment \
+                 to custom rules that allow the `v*` release tags"
+            ),
+        ),
+        EnvironmentRead::OpenPattern(open) => (
+            Outcome::Fail,
+            None,
+            format!(
+                "`{environment}` environment admits a freshly pushed ref: {} matches a name like \
+                 `probe-1`, so anyone who can push a branch or tag can enter it — narrow it to \
+                 the `v*` release tags",
+                open.join(", ")
+            ),
+        ),
+        EnvironmentRead::Protected(rules) => (
+            Outcome::Pass,
+            None,
+            format!("`{environment}` environment protected: {rules} ✓"),
+        ),
     }
 }
 
@@ -3490,50 +3796,121 @@ mod tests {
         assert!(r.messages.join("\n").contains("no Trusted Publishing path"));
     }
 
-    /// The environments API answers 404 for BOTH "no such environment" and "a
-    /// token that cannot see environments". Asserting the first would tell a
-    /// maintainer to create an environment that already exists.
+    /// The classifier asks one question: can a ref somebody just pushed reach
+    /// what the environment guards? Reviewers and timers alone do not answer
+    /// it; only a deployment-branch policy does.
     #[test]
-    fn an_ambiguous_404_on_the_environment_read_degrades_rather_than_asserting_absence() {
-        let protected = serde_json::json!({
+    fn the_environment_classifier_passes_only_a_policy_a_probe_branch_cannot_match() {
+        let reviewed_only = serde_json::json!({
             "name": "release",
             "protection_rules": [
                 {"type": "required_reviewers", "reviewers": [{"type": "User"}]},
                 {"type": "wait_timer", "wait_timer": 10}
-            ]
+            ],
+            "deployment_branch_policy": null
         });
-        match classify_environment(&protected) {
-            EnvironmentRead::Protected(d) => {
+        match classify_environment(&reviewed_only, None, None) {
+            EnvironmentRead::AnyRef(d) => {
                 assert!(d.contains("1 required reviewer(s)"), "{d}");
                 assert!(d.contains("10-minute wait timer"), "{d}");
             }
-            _ => panic!("a reviewed, timed environment is protected"),
+            _ => panic!("reviewers without a branch policy still admit every branch"),
         }
 
         let bare = serde_json::json!({"name": "release", "protection_rules": []});
         assert!(
-            matches!(classify_environment(&bare), EnvironmentRead::Unprotected),
+            matches!(
+                classify_environment(&bare, None, None),
+                EnvironmentRead::Unprotected
+            ),
             "an environment with no rules is a label, not a gate"
         );
 
-        let branch_only = serde_json::json!({
+        let protected_branches = serde_json::json!({
             "name": "release",
-            "protection_rules": [],
-            "deployment_branch_policy": {"protected_branches": true}
+            "protection_rules": [{"type": "branch_policy"}],
+            "deployment_branch_policy": {"protected_branches": true, "custom_branch_policies": false}
         });
+        assert!(matches!(
+            classify_environment(&protected_branches, None, Some(true)),
+            EnvironmentRead::Protected(_)
+        ));
         assert!(
             matches!(
-                classify_environment(&branch_only),
-                EnvironmentRead::Protected(_)
+                classify_environment(&protected_branches, None, Some(false)),
+                EnvironmentRead::NoProtectedBranch
             ),
-            "a deployment-branch policy is a real restriction"
+            "protected-branches-only with no protected branch must be called out"
         );
+        assert!(
+            matches!(
+                classify_environment(&protected_branches, None, None),
+                EnvironmentRead::Unavailable("scan-error", _)
+            ),
+            "an unread branch list proves nothing"
+        );
+
+        let custom = serde_json::json!({
+            "name": "release",
+            "protection_rules": [{"type": "branch_policy"}],
+            "deployment_branch_policy": {"protected_branches": false, "custom_branch_policies": true}
+        });
+        let tags_only = serde_json::json!({"total_count": 1, "branch_policies": [
+            {"name": "v*", "type": "tag"}
+        ]});
+        match classify_environment(&custom, Some(&tags_only), None) {
+            EnvironmentRead::Protected(d) => assert!(d.contains("tag `v*`"), "{d}"),
+            _ => panic!("a v* tag rule cannot match a probe branch"),
+        }
+        for open in ["*", "**", "*/*", "probe*", "?robe-1"] {
+            let list = serde_json::json!({"branch_policies": [
+                {"name": "v*", "type": "tag"},
+                {"name": open}
+            ]});
+            match classify_environment(&custom, Some(&list), None) {
+                EnvironmentRead::OpenPattern(p) => {
+                    assert!(p.iter().any(|l| l.contains("branch or tag")), "{p:?}")
+                }
+                _ => panic!("`{open}` admits a freshly pushed ref"),
+            }
+        }
+        let main_only =
+            serde_json::json!({"branch_policies": [{"name": "main", "type": "branch"}]});
+        assert!(matches!(
+            classify_environment(&custom, Some(&main_only), None),
+            EnvironmentRead::Protected(_)
+        ));
+        assert!(matches!(
+            classify_environment(&custom, None, None),
+            EnvironmentRead::Unavailable("scan-error", _)
+        ));
 
         let nameless = serde_json::json!({"message": "Not Found"});
         assert!(matches!(
-            classify_environment(&nameless),
+            classify_environment(&nameless, None, None),
             EnvironmentRead::Missing
         ));
+    }
+
+    #[test]
+    fn deployment_rule_globs_follow_github_path_semantics() {
+        for (pattern, name, want) in [
+            ("v*", "v1.2.3", true),
+            ("v*", "probe-1", false),
+            ("*", "probe-1", true),
+            ("*", "probe/1", false),
+            ("**", "probe/1", true),
+            ("release/*", "release/1.x", true),
+            ("release/*", "release/a/b", false),
+            ("v[0-9]*", "v1", true),
+            ("v[0-9]*", "va", false),
+            ("v[!0-9]*", "va", true),
+            ("?robe-1", "probe-1", true),
+            ("main", "main", true),
+            ("main", "mainline", false),
+        ] {
+            assert_eq!(ref_glob_matches(pattern, name), want, "{pattern} vs {name}");
+        }
     }
 
     // ────────────────────────── maintainer-mfa ──────────────────────────────
@@ -4451,8 +4828,8 @@ mod tests {
         let cases = [
             (
                 r#"{"name":"release","protection_rules":[{"type":"required_reviewers","reviewers":[{"type":"User"}]}]}"#,
-                Outcome::Pass,
-                "environment protected",
+                Outcome::Fail,
+                "no deployment-branch policy",
             ),
             (
                 r#"{"name":"release","protection_rules":[]}"#,
@@ -4462,7 +4839,7 @@ mod tests {
             (
                 r#"{"message":"Not Found"}"#,
                 Outcome::Fail,
-                "create it and add required reviewers",
+                "create it and limit its deployment branches",
             ),
         ];
         for (payload, want, needle) in cases {
@@ -4474,6 +4851,41 @@ mod tests {
             let joined = r.messages.join("\n");
             assert_eq!(r.outcome, want, "payload {payload} → {joined}");
             assert!(joined.contains(needle), "payload {payload} → {joined}");
+        }
+    }
+
+    /// Custom deployment rules take a second read, and the verdict follows
+    /// the rules, not the mere presence of a policy.
+    #[test]
+    fn the_environment_gate_reads_custom_rules_and_fails_one_a_probe_branch_matches() {
+        let (dir, _) = crate::testutil::repo_with_gh_repo("o/r", "main");
+        let root = dir.path();
+        write(root, "package.json", r#"{"name":"x","version":"1.0.0"}"#);
+        crate::init::bootstrap(root).unwrap();
+        let env = r#"{"name":"release","protection_rules":[{"type":"branch_policy"}],"deployment_branch_policy":{"protected_branches":false,"custom_branch_policies":true}}"#;
+        for (rules, want, needle) in [
+            (
+                r#"{"total_count":1,"branch_policies":[{"name":"v*","type":"tag"}]}"#,
+                Outcome::Pass,
+                "deployment limited to tag `v*`",
+            ),
+            (
+                r#"{"total_count":2,"branch_policies":[{"name":"v*","type":"tag"},{"name":"*","type":"branch"}]}"#,
+                Outcome::Fail,
+                "admits a freshly pushed ref",
+            ),
+        ] {
+            let script = format!(
+                "case \"$2\" in\n  *deployment-branch-policies*) cat <<'EOF'\n{rules}\nEOF\n;;\n  *) cat <<'EOF'\n{env}\nEOF\n;;\nesac"
+            );
+            let r = crate::testutil::with_env(|lock| {
+                lock.fake_tool("gh", &script);
+                let ctx = Ctx::discover(root).unwrap();
+                verify_trusted_publishing(&ctx, ctx.require_config().unwrap())
+            });
+            let joined = r.messages.join("\n");
+            assert_eq!(r.outcome, want, "{rules} → {joined}");
+            assert!(joined.contains(needle), "{rules} → {joined}");
         }
     }
 

@@ -19,9 +19,23 @@ versions.
   without that wait unless `require_release_age = false` is set. The tool-pin
   proposer holds releases younger than 7 days, or with no publication time.
   See [phase 2](docs/phase-2.md#scorecard-and-renovate).
+- `release-secrets` control (on by default, Phase 3): the `release` environment
+  must admit only refs a pushed branch cannot match, release-like secrets must
+  not be stored at repository or organization level, and a tag ruleset must
+  guard `v*` tags. `sscsb harden release-secrets [--apply]` creates or completes
+  the tag ruleset. See [Phase 3](docs/phase-3.md#release-credentials-limited-to-protected-refs).
+- Workflow audit warns about a job that reads release credentials with no
+  `environment:` when a `pull_request` or any-branch `push` trigger runs it.
 
 ### Changed
 
+- The release and publish jobs in `release.yml` now run in the `release`
+  environment. Set its deployment rule to the `v*` tags before upgrading, and
+  update any cloud trust policy keyed on the `ref:` form of the OIDC `sub`
+  claim to `repo:OWNER/REPO:environment:release`.
+- `trusted-publishing` now fails a `release` environment whose only protection
+  is required reviewers or a wait timer: it must have a deployment-branch
+  policy that a freshly pushed branch cannot match.
 - Pre-commit requires configured secret scanners to finish, unless explicitly
   opting into fail-open or disabling a scanner. An installed hook with missing
   policy fails closed and explains how to restore the config.

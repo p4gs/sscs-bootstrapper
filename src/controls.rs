@@ -356,6 +356,16 @@ pub const CONTROLS: &[ControlDef] = &[
         default_options: &[],
     },
     ControlDef {
+        id: "release-secrets",
+        phase: 3,
+        name: "Release credentials limited to protected refs",
+        summary: "The release environment admits only refs a pushed branch cannot match, release credentials live in it rather than in repo/org secrets, and a tag ruleset guards `v*` tags",
+        default_enabled: true,
+        tools: &["gh"],
+        // The environment the release and publish jobs run in.
+        default_options: &[("environment", "\"release\"")],
+    },
+    ControlDef {
         id: "harden-runner",
         phase: 3,
         name: "Harden-Runner",
@@ -801,6 +811,7 @@ pub fn verify_control(ctx: &Ctx, cfg: &Config, def: &'static ControlDef) -> Veri
         | "octo-sts"
         | "harden-runner" => crate::workflows::verify_template_control(ctx, def.id),
         "provenance-verify" => crate::provenance::verify_provenance_control(ctx),
+        "release-secrets" => crate::release_secrets::verify_release_secrets(ctx, cfg),
         "sast" => crate::sast::verify_sast_control(ctx, cfg),
         "sighthound" => crate::sast::verify_sighthound_control(ctx),
         "socket-firewall" => crate::deps::verify_socket_control(ctx),

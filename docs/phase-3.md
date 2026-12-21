@@ -15,6 +15,7 @@ This is the phase that gets you to **SLSA Build Level 3**.
 | `sbom-attestation` | GitHub-native SBOM attestation bound to the artifact digest | actions/attest (sbom-path), gh | on |
 | `provenance-verify` | Verification gate before promote / deploy / publish | slsa-verifier, Cosign | on |
 | `octo-sts` | Short-lived, repo-scoped credentials instead of PATs | Octo STS | on |
+| `release-secrets` | Release credentials reachable only from refs a pushed branch cannot match | GitHub environments + tag rulesets, gh | on |
 | `harden-runner` | Egress and tamper monitoring on every job | StepSecurity Harden-Runner | on |
 | `witness` | Richer in-toto attestation capture around build steps | Witness | off |
 | `model-signing` | Sign & verify ML model artifacts with Sigstore keyless signing (applies when models are present) | OpenSSF Model Signing | off |
@@ -717,6 +718,65 @@ ids in from `gh api repos/<slug> --jq .id` and `gh api users/<owner> --jq .id`
 when `gh` is available, and otherwise renders `[0-9]+` for each and logs a
 `note` naming those two commands. Pin them: the ids are what survive a rename,
 and what a re-created repository of the same name does not share.
+
+## Release credentials limited to protected refs
+
+Keyless signing removes the long-lived key, but a release still holds
+something worth stealing: the OIDC identity that signs, and often a registry
+token or a GPG key in an Actions secret. A repository secret is readable by a
+workflow on **any** branch, and anyone with push access can create a branch
+whose workflow prints it. No review is involved, and branch protection on
+`main` does not help, because the branch was never `main`.
+
+`release-secrets` checks three things, read-only:
+
+1. **The `release` environment admits only refs a probe branch cannot match.**
+   The jobs in `release.yml` that sign and publish name `environment: release`,
+   so the environment's deployment rules decide which refs may reach them. The
+   check reads those rules and asks whether a freshly pushed `probe-1` or
+   `probe/1` branch would match. A tag rule such as `v*` passes; a wildcard
+   branch rule, no rule at all, or required reviewers and a wait timer with
+   no deployment-branch policy fail. "Protected branches only" passes when the
+   repository has a protected branch — but it admits no tags, so a tag-triggered
+   release cannot deploy through it.
+2. **Release-like secrets are not stored at repository or organization level.**
+   Secret *names* only (never values) are read from
+   `repos/{slug}/actions/secrets` and the organization secrets shared with the
+   repository. A name such as `NPM_TOKEN`, `COSIGN_KEY` or `GPG_PRIVATE_KEY`
+   there degrades the control: move it into the `release` environment.
+3. **A tag ruleset guards `v*` tags.** An active ruleset that includes
+   `refs/tags/v*` and restricts creation, update and deletion, so nobody can
+   push a release tag the release workflow will then trust.
+
+Missing reads (no `gh`, no admin token) degrade rather than fail, and say so.
+
+```sh
+sscsb verify release-secrets
+sscsb harden release-secrets           # plan only
+sscsb harden release-secrets --apply   # create or complete the tag ruleset
+```
+
+`harden release-secrets` writes only the tag ruleset (`sscsb: release tags`,
+with repository admins allowed to bypass). It leaves the environment's
+deployment rules and your secrets alone: those decide who can release, and
+that is yours to set in **Settings → Environments → release → Deployment
+branches and tags**, with a tag rule for `v*`.
+
+**Set that rule before you merge the change that adds `environment: release`.**
+Until it exists, a tag push cannot deploy to the environment and the release
+job waits or fails.
+
+**The OIDC `sub` claim changes.** A job that names an environment is issued a
+token whose `sub` is `repo:OWNER/REPO:environment:release` instead of
+`repo:OWNER/REPO:ref:refs/tags/v1.2.3`. Sigstore verification is unaffected —
+`--identity` checks the workflow path and ref, not `sub` — but any cloud or
+registry trust policy keyed on the `ref:` form of `sub` must be updated to the
+`environment:` form.
+
+The workflow audit backs this up from the other side: a job that reads a
+secret other than its own `GITHUB_TOKEN`, inherits every secret, or holds
+`id-token: write`, with no `environment:`, under a `pull_request` trigger or a
+`push` that runs on any branch, is a warning in `sscsb verify actions-audit`.
 
 ## Harden-Runner on every job
 
