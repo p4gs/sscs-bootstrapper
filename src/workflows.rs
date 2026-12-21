@@ -3539,6 +3539,11 @@ pub fn verify_template_control(ctx: &Ctx, control: &'static str) -> VerifyResult
 /// now parses each workflow and asks [`crate::audit::harden_runner_status`] the
 /// per-job question, and anything it could not read, parse, or find jobs in is
 /// reported as unverified rather than silently counted either way.
+///
+/// A job that names an `environment:` can read that environment's secrets, so
+/// it is also asked which egress policy it runs. `audit` there, or `block`
+/// with no allowlist, makes the control Degraded with the "advisory" reason
+/// rather than Fail, so a repository that passed before keeps passing.
 fn verify_harden_runner(ctx: &Ctx) -> VerifyResult {
     let dir = ctx.root.join(".github").join("workflows");
     if !dir.is_dir() {
@@ -3550,6 +3555,8 @@ fn verify_harden_runner(ctx: &Ctx) -> VerifyResult {
     }
     let mut messages = Vec::new();
     let mut missing = 0usize;
+    let mut advisory = 0usize;
+    let mut blocking = 0usize;
     let mut workflows = 0usize;
     let mut entries: Vec<_> = std::fs::read_dir(&dir)
         .map(|d| d.filter_map(|e| e.ok()).map(|e| e.path()).collect())
@@ -3590,6 +3597,40 @@ fn verify_harden_runner(ctx: &Ctx) -> VerifyResult {
             ));
             continue;
         }
+        // The jobs that can read an environment's secrets: there, audit mode
+        // records an exfiltrating connection and lets it through.
+        for env in crate::audit::environment_egress(&content).unwrap_or_default() {
+            let (job, environment) = (&env.job, &env.environment);
+            match env.policy.as_deref() {
+                None => {}
+                Some("block") if env.allowed_endpoints == 0 => {
+                    advisory += 1;
+                    messages.push(format!(
+                        "{name}: job `{job}` (environment `{environment}`) blocks egress with \
+                         no `allowed-endpoints`, so every outbound connection is refused — \
+                         list the hosts its steps need"
+                    ));
+                }
+                Some("block") => {
+                    blocking += 1;
+                    messages.push(format!(
+                        "{name}: job `{job}` (environment `{environment}`) blocks egress to \
+                         all but {} allowed endpoint(s)",
+                        env.allowed_endpoints
+                    ));
+                }
+                Some(policy) => {
+                    advisory += 1;
+                    messages.push(format!(
+                        "{name}: job `{job}` can read the `{environment}` environment's \
+                         secrets but runs harden-runner with `egress-policy: {policy}` — a \
+                         connection that carries a credential out is recorded, not stopped. \
+                         Set `egress-policy: block` with an `allowed-endpoints` list (the \
+                         sscsb release and publish templates ship one)"
+                    ));
+                }
+            }
+        }
         for (job, status) in jobs {
             match status {
                 crate::audit::HardenRunner::Present => {
@@ -3620,12 +3661,24 @@ fn verify_harden_runner(ctx: &Ctx) -> VerifyResult {
         );
         return VerifyResult::new("harden-runner", Outcome::Degraded, messages);
     }
-    let outcome = if missing == 0 {
-        Outcome::Pass
-    } else {
-        Outcome::Fail
-    };
-    VerifyResult::new("harden-runner", outcome, messages)
+    if blocking > 0 {
+        messages.push(
+            "block mode is enforced by Harden-Runner's free tier only on public repositories \
+             using GitHub-hosted runners; on a private repository or a self-hosted runner it \
+             needs a StepSecurity plan, or the policy is not applied"
+                .into(),
+        );
+    }
+    if missing > 0 {
+        return VerifyResult::new("harden-runner", Outcome::Fail, messages);
+    }
+    // A job that reads release secrets under audit is a gap, not a broken
+    // install: repositories that passed before this check keep passing as
+    // Degraded instead of failing on upgrade.
+    if advisory > 0 {
+        return VerifyResult::degraded("harden-runner", "advisory", messages);
+    }
+    VerifyResult::new("harden-runner", Outcome::Pass, messages)
 }
 
 pub fn verify_pr_template(ctx: &Ctx) -> VerifyResult {
@@ -3729,7 +3782,7 @@ mod tests {
         for (dest, content) in rendered_workflows() {
             assert!(
                 content.contains(
-                    "step-security/harden-runner@bf7454d06d71f1098171f2acdf0cd4708d7b5920"
+                    "step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab"
                 ),
                 "{dest} lacks the pinned harden-runner step"
             );
@@ -4206,7 +4259,7 @@ mod tests {
             ctx.root.join(".github/workflows/custom.yml"),
             "name: custom\non: push\npermissions:\n  contents: read\njobs:\n  b:\n    \
              runs-on: ubuntu-latest\n    steps:\n      \
-             # - uses: step-security/harden-runner@bf7454d06d71f1098171f2acdf0cd4708d7b5920\n      \
+             # - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab\n      \
              - run: echo hi\n",
         )
         .unwrap();
@@ -4236,7 +4289,7 @@ mod tests {
             ctx.root.join(".github/workflows/custom.yml"),
             "name: custom\non: push\npermissions:\n  contents: read\njobs:\n  \
              hardened:\n    runs-on: ubuntu-latest\n    steps:\n      \
-             - uses: step-security/harden-runner@bf7454d06d71f1098171f2acdf0cd4708d7b5920\n        \
+             - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab\n        \
              with:\n          egress-policy: audit\n      - run: echo hi\n  \
              unhardened:\n    runs-on: ubuntu-latest\n    steps:\n      - run: curl evil.example\n",
         )
@@ -4262,6 +4315,138 @@ mod tests {
                 .any(|m| m.contains("custom.yml: harden-runner present") && m.contains("hardened")),
             "{:?}",
             result.messages
+        );
+    }
+
+    fn environment_job(policy: &str) -> String {
+        format!(
+            "name: deploy\non: push\npermissions:\n  contents: read\njobs:\n  \
+             ship:\n    runs-on: ubuntu-latest\n    environment: release\n    steps:\n      \
+             - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab\n        \
+             with:\n{policy}      - run: echo hi\n"
+        )
+    }
+
+    /// A job that can read the release environment's secrets under audit is a
+    /// gap: the connection that carries a credential out is recorded, not
+    /// stopped. It degrades the control; it does not fail it.
+    #[test]
+    fn an_environment_job_on_audit_egress_degrades_harden_runner() {
+        let (_d, ctx) = repo();
+        std::fs::write(
+            ctx.root.join(".github/workflows/deploy.yml"),
+            environment_job("          egress-policy: audit\n"),
+        )
+        .unwrap();
+        let result = verify_template_control(&ctx, "harden-runner");
+        assert_eq!(result.outcome, Outcome::Degraded, "{:?}", result.messages);
+        assert_eq!(result.degraded_reason, Some("advisory"));
+        assert!(
+            result
+                .messages
+                .iter()
+                .any(|m| m.contains("deploy.yml: job `ship`")
+                    && m.contains("`release` environment")
+                    && m.contains("egress-policy: audit")),
+            "{:?}",
+            result.messages
+        );
+    }
+
+    #[test]
+    fn an_environment_job_blocking_with_an_allowlist_passes_with_the_tier_note() {
+        let (_d, ctx) = repo();
+        std::fs::write(
+            ctx.root.join(".github/workflows/deploy.yml"),
+            environment_job(
+                "          egress-policy: block\n          allowed-endpoints: >\n            \
+                 github.com:443\n            api.github.com:443\n",
+            ),
+        )
+        .unwrap();
+        let result = verify_template_control(&ctx, "harden-runner");
+        assert_eq!(result.outcome, Outcome::Pass, "{:?}", result.messages);
+        assert!(
+            result
+                .messages
+                .iter()
+                .any(|m| m.contains("deploy.yml: job `ship`") && m.contains("2 allowed")),
+            "{:?}",
+            result.messages
+        );
+        assert!(
+            result.messages.iter().any(|m| m.contains("free tier")),
+            "{:?}",
+            result.messages
+        );
+    }
+
+    /// Harden-Runner's default policy is `block`; with no allowlist that
+    /// refuses every connection, which breaks the job rather than guarding it.
+    #[test]
+    fn an_environment_job_blocking_with_no_allowlist_degrades_harden_runner() {
+        let (_d, ctx) = repo();
+        std::fs::write(
+            ctx.root.join(".github/workflows/deploy.yml"),
+            environment_job("          disable-telemetry: true\n"),
+        )
+        .unwrap();
+        let result = verify_template_control(&ctx, "harden-runner");
+        assert_eq!(result.outcome, Outcome::Degraded, "{:?}", result.messages);
+        assert!(
+            result
+                .messages
+                .iter()
+                .any(|m| m.contains("no `allowed-endpoints`")),
+            "{:?}",
+            result.messages
+        );
+    }
+
+    /// Every shipped job that runs in an environment blocks egress, and its
+    /// allowlist sits inside a `sscsb:customize` region so a repository can
+    /// add a host without drifting from the template.
+    #[test]
+    fn every_environment_job_in_the_templates_blocks_egress_from_a_customize_region() {
+        let mut seen = 0;
+        let shipped = ARTIFACTS
+            .iter()
+            .map(|a| (a.dest, a.content))
+            .chain(
+                crate::distribution::DIST_ARTIFACTS
+                    .iter()
+                    .map(|a| (a.dest, a.content)),
+            )
+            .filter(|(dest, _)| dest.ends_with(".yml"));
+        for (dest, content) in shipped {
+            let Ok(jobs) = crate::audit::environment_egress(content) else {
+                continue;
+            };
+            for env in jobs {
+                seen += 1;
+                assert_eq!(
+                    env.policy.as_deref(),
+                    Some("block"),
+                    "{} job `{}` must block egress",
+                    dest,
+                    env.job
+                );
+                assert!(env.allowed_endpoints > 0, "{} `{}`", dest, env.job);
+            }
+            let mut inside = false;
+            for line in content.lines() {
+                if line.contains("sscsb:customize-begin") {
+                    inside = true;
+                } else if line.contains("sscsb:customize-end") {
+                    inside = false;
+                } else if line.trim_start().starts_with("allowed-endpoints:") {
+                    assert!(inside, "{}: allowlist outside a customize region", dest);
+                }
+            }
+        }
+        assert!(
+            seen >= 5,
+            "release, publish and three publish-* jobs: {seen}"
         );
     }
 
@@ -9062,14 +9247,15 @@ mod tests {
     /// depends on it, and the extra-assets slot (this repository stages its
     /// own agent skill there; the template leaves it empty, because SKILL.md
     /// is sscsb's skill and a downstream release publishing it would be
-    /// shipping an asset meaningless to that repository).
+    /// shipping an asset meaningless to that repository), and the two
+    /// egress allowlists of the block-mode `release` and `publish` jobs.
     /// `deploy-gate.yml` has no such region: it is identical.
     /// Either file drifting from the other fails here.
     #[test]
     fn dogfood_release_workflows_are_the_rendered_templates() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         for (dest, regions) in [
-            (".github/workflows/release.yml", 4),
+            (".github/workflows/release.yml", 6),
             (".github/workflows/deploy-gate.yml", 0),
         ] {
             let template = ARTIFACTS.iter().find(|a| a.dest == dest).unwrap();

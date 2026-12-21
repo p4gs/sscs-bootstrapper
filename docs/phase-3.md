@@ -805,8 +805,53 @@ than afterwards — the exfiltration was network egress from a build step to a p
 that build step had no reason to talk to.
 
 Every workflow template `sscsb` ships runs it, and `sscsb verify harden-runner`
-checks that **every** workflow in your repository still does. Start in `audit`
-mode, learn your legitimate egress, then move to `block`.
+checks that **every** workflow in your repository still does. Most jobs run in
+`audit` mode: Harden-Runner records each outbound connection and lets it through,
+so you can see your legitimate egress before you restrict it.
+
+### Block mode for jobs that hold release credentials
+
+`audit` records a connection that carries a secret out; it does not stop it. For
+the jobs that can read release credentials, that is not enough, so the templates
+run them in `block` mode with an `allowed-endpoints` list:
+
+| Workflow | Job | Holds |
+| --- | --- | --- |
+| `release.yml` | `release` | the keyless signing identity and attestation writes |
+| `release.yml` | `publish` | the token that writes the GitHub release |
+| `publish-crates.yml`, `publish-npm.yml`, `publish-pypi.yml` | `publish` | the registry's Trusted Publishing exchange |
+
+Every step in these jobs is one `sscsb` wrote, so the hosts they need are known.
+Each list sits inside a `sscsb:customize` region (`release-egress`,
+`publish-egress`, `crates-egress`, `npm-egress`, `pypi-egress`). If a step fails
+because a host it needs is missing, add the host there rather than going back to
+`audit`. Harden-Runner's job summary and its insights page list every host a run
+reached, which is the easiest way to find one.
+
+The signing and attestation templates that run your own build step in the same
+job (`release-sign.yml`, `release-attest.yml`, `release-attest-sbom.yml`) stay on
+`audit`, because `sscsb` cannot know which hosts your build needs. If you can,
+move the build into its own job and hand the artifact over, so the job that
+signs runs only steps with known hosts.
+
+`sscsb verify harden-runner` reads every job that names an `environment:`, because
+those are the jobs that can read an environment's secrets. One that runs
+Harden-Runner in `audit` mode, or in `block` mode with no `allowed-endpoints`,
+makes the control `Degraded` (`degraded_reason = advisory`); it is never a
+`Fail`, so a repository that passed before keeps passing.
+
+Know the limits before relying on it:
+
+- The free Harden-Runner tier enforces `block` only on public repositories using
+  GitHub-hosted runners. A private repository or a self-hosted runner needs a
+  StepSecurity plan; without one the policy is not applied.
+- In v2.24.0, if Harden-Runner cannot resolve the Actions cache host, it stays in
+  `block` mode and allows the cache endpoints itself. v2.20.0, the version the
+  templates pinned before, fell back to `audit` in that case, which is one
+  reason they now pin v2.24.0.
+- `block` limits which hosts a job can reach. It does not stop a job from writing
+  a secret into a run artifact, a log line, or a release asset on an allowed
+  host, so keep the steps in these jobs few and reviewed.
 
 ## Witness (optional)
 
