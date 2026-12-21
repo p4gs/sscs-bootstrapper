@@ -1265,6 +1265,20 @@ fn cmd_deps(cwd: &std::path::Path, action: DepsAction) -> Result<ExitCode> {
             }
             deps::approve_package(&ctx, &package)?;
             println!("approved {package} → .sscsb/policy/packages.toml");
+            let git = deps::approve_git_sources(&ctx, &package)?;
+            for (url, rev) in &git.recorded {
+                println!("approved {package} from git {url} at commit {rev}");
+            }
+            if !git.unpinned.is_empty() {
+                for desc in &git.unpinned {
+                    eprintln!(
+                        "  ✗ {package} uses git source {desc}, which does not name one full \
+                         commit; it stays blocked until pinned with `rev = \"<40-hex id>\"` \
+                         and approved again"
+                    );
+                }
+                return fail(1);
+            }
             ok()
         }
         DepsAction::Baseline { offline } => {
@@ -1311,6 +1325,9 @@ fn cmd_deps(cwd: &std::path::Path, action: DepsAction) -> Result<ExitCode> {
         DepsAction::List => {
             for pkg in deps::load_approved(&ctx)? {
                 println!("{pkg}");
+            }
+            for src in deps::load_approved_git_sources(&ctx)? {
+                println!("{} git {} at commit {}", src.qualified, src.url, src.rev);
             }
             ok()
         }

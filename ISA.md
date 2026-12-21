@@ -391,6 +391,7 @@ Solo developers and small teams in AI-heavy workflows (AI-generated / AI-reviewe
 - [x] ISC-52: Renovate onboarding: `sscsb init` writes a `renovate.json5` with digest pinning, lockfile maintenance, grouped updates, and rate limits (probe: Read + JSON5 parse via tool run)
 - [x] ISC-53: Package-existence validation: `sscsb check-deps` validates newly-introduced package names against their registry (crates.io/npm/PyPI) and flags nonexistent (hallucinated) names (probe: fabricated dep name → flagged, real name → pass)
 - [x] ISC-54: New-package approval gate: a new dependency absent from the approved-packages baseline blocks at pre-commit/pre-push until `sscsb deps approve <pkg>` (probe: block then approve then pass)
+- [x] ISC-162: A git dependency clears the gate only through an approval bound to its URL and one full commit id. A branch, tag, short hash, a different URL or a different commit stays blocked, and so does every other non-registry source. (probe: deps tests for block, approve, pass and each mismatch)
 - [x] ISC-55: Typosquat heuristic: near-name-collision check against a popular-package list for the ecosystem (probe: `serde_json` [underscore typo of serde_json crate name space] or `reqests` flagged)
 - [x] ISC-56: Lockfile-exact enforcement: audit flags CI installs not using frozen/locked flags (`--locked`, `npm ci`, `--frozen-lockfile`) (probe: fixture)
 - [x] ISC-57: Optional Grype behind config flag, default off; enabled+present → runs on SBOM; enabled+absent → degrade (probe)
@@ -529,6 +530,7 @@ Owner's literal: "Execute increment 3" — the SBOM-attestation follow-up flagge
 | 92,110,111 | bash | exhaustive templates/controls invariants | all iterated | cargo test --locked --lib | derived: pin-everything |
 | 96-108 | manual | documentation and adversarial review | matches ISC-96..108 | inspect README.md, AGENTS.md, docs/phase-*.md and recorded review findings | literal |
 | 109-116 | bash | anti-criteria sweeps | clean | rg/trufflehog/gitleaks | derived: no-fakery |
+| 162 | bash | git-source approval gate: block, approve, pass, and every kind of move | all pass | cargo test --locked --lib deps::tests | literal |
 | 117-122 | manual | inspect phase gate evidence and commit history | matches ISC-117..122 | inspect the criteria above and git log --format=fuller | literal |
 
 Note: ∀-invariants over templates (ISC-110/111/92) are implemented as Rust unit tests iterating the embedded template set — the Rust-native equivalent of `bun-property` universal claims (finite enumerable domain, so exhaustive iteration beats sampling).
@@ -551,6 +553,7 @@ Note: ∀-invariants over templates (ISC-110/111/92) are implemented as Rust uni
 
 ## Decisions
 
+- D-162 (2026-12-20): Prompted by ERR-20261220-233557-5062, the owner's ask "Fix sscsb first". The package-trust gate could never clear a git dependency, because `deps approve` was not read for git sources. Fix: a cargo git dependency clears only with a name approval plus an `[approved_sources]` entry for the same URL and full commit id. Cargo git sources now carry their rev, tag or branch, so moving any of them is a new source. Evidence: 75/75 deps tests, 7 of them new; clippy and fmt clean. Full suite 1026 passed. The 14 failures are scanner tests (sast, scan, sbom, sast hook) whose network access the sandbox blocks. End to end, on the ADE-Bootstrapper `feat/gui-rune` stage, the built binary recorded both Rune approvals, and its commit-msg and pre-commit hooks exited 0; installed 0.5.0 blocked the same stage.
 - D-1 (2026-07-12): Algorithm doctrine path — system prompt (LifeOS tree, v6.24.0) supersedes CLAUDE.md's PAI v6.3.0 pointer; ran v6.24.0. TF-SPLITBRAIN standing.
 - D-2 (2026-07-12): ISA skill invocation unavailable (no skills surfaced in this session's available list) → ISA written directly per IsaFormat; append discipline maintained manually.
 - D-3 (2026-07-12): E5 Interview waived: principal's goal literal mandates autonomy ("pause only for … input only I can give — ask, then end the turn"), session is unattended, density 0.90 with zero unresolved forks; the interview's purpose (fill context gaps) is pre-satisfied by the 4,000-char goal + canonical spec. Waiver is the conversation-context override sanctioned by doctrine.

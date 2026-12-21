@@ -146,6 +146,24 @@ impl DepSource {
     pub fn is_registry_resolvable(&self) -> bool {
         matches!(self, DepSource::Registry | DepSource::Alias(_))
     }
+
+    /// `(url, commit)` when this is a git source pinned to one exact commit,
+    /// i.e. a cargo `rev = "<full object id>"`. Only such a source can carry an
+    /// approval: a branch, a tag or a short hash can come to mean different
+    /// code after it was reviewed, so approving one would approve code nobody
+    /// has seen. Every other non-registry source stays blocked.
+    ///
+    /// Only the cargo parser writes `?rev=` (see [`cargo_git_source`]), and the
+    /// callers check the ecosystem too. A URL that already carries `?` or `#`
+    /// is refused: what such a URL selects is up to the fetcher, not the rev.
+    pub fn pinned_git_commit(&self) -> Option<(&str, &str)> {
+        let DepSource::Git(s) = self else {
+            return None;
+        };
+        let (url, rev) = s.rsplit_once("?rev=")?;
+        (!url.is_empty() && !url.contains(['?', '#']) && is_full_commit_id(rev))
+            .then_some((url, rev))
+    }
 }
 
 /// A dependency as a (name, source) pair — the real trust unit. Two entries are
@@ -244,7 +262,7 @@ fn cargo_dep_source(val: &toml::Value) -> DepSource {
         return DepSource::Registry; // `name = "1.0"`
     };
     if let Some(u) = t.get("git").and_then(|v| v.as_str()) {
-        DepSource::Git(u.to_string())
+        DepSource::Git(cargo_git_source(u, t))
     } else if let Some(p) = t.get("path").and_then(|v| v.as_str()) {
         DepSource::Path(p.to_string())
     } else if let Some(r) = t.get("registry").and_then(|v| v.as_str()) {
@@ -252,6 +270,29 @@ fn cargo_dep_source(val: &toml::Value) -> DepSource {
     } else {
         DepSource::Registry // `name = { version = "1" }`
     }
+}
+
+/// A cargo git source together with the reference it selects, in the
+/// `<url>?rev=<r>` / `?tag=` / `?branch=` form Cargo.lock uses.
+///
+/// The reference is part of the trust unit. Keyed by URL alone, moving a
+/// dependency from a reviewed commit to `branch = "main"` (or to any other
+/// commit) of the same repository was an unchanged dependency, and the gate
+/// never saw it. Cargo rejects more than one of the three keys, so the first
+/// one present is the only one.
+fn cargo_git_source(url: &str, t: &toml::Table) -> String {
+    for kind in ["rev", "tag", "branch"] {
+        if let Some(r) = t.get(kind).and_then(|v| v.as_str()) {
+            return format!("{url}?{kind}={r}");
+        }
+    }
+    url.to_string()
+}
+
+/// Whether `r` names one exact commit: a full SHA-1 or SHA-256 object id. A
+/// short hash, a tag or a branch can each come to mean different code later.
+fn is_full_commit_id(r: &str) -> bool {
+    matches!(r.len(), 40 | 64) && r.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn cargo_specs(content: &str) -> BTreeSet<DepSpec> {
@@ -930,6 +971,142 @@ fn approved_from_policy(ctx: &Ctx) -> Result<Option<BTreeSet<String>>> {
     Ok(Some(out))
 }
 
+/// One human approval of a git dependency, bound to the exact code reviewed.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ApprovedGitSource {
+    /// `eco:name`, as in the `[approved]` baseline.
+    pub qualified: String,
+    pub url: String,
+    /// A full commit object id; nothing else is ever recorded or matched.
+    pub rev: String,
+}
+
+/// The `[approved_sources]` table of the packages policy:
+///
+/// ```toml
+/// [approved_sources]
+/// cargo = [{ name = "rune", git = "https://github.com/o/rune", rev = "<40 hex>" }]
+/// ```
+///
+/// An entry that is malformed, or whose `rev` is not a full commit id, is
+/// skipped rather than trusted: an approval that cannot be read approves
+/// nothing, so the gate stays closed for it.
+pub fn load_approved_git_sources(ctx: &Ctx) -> Result<BTreeSet<ApprovedGitSource>> {
+    let mut out = BTreeSet::new();
+    let Some(text) = read_packages_policy(ctx)? else {
+        return Ok(out);
+    };
+    let table: toml::Table = text
+        .parse()
+        .with_context(|| format!("parsing {PACKAGES_POLICY}"))?;
+    let Some(sources) = table.get("approved_sources").and_then(|v| v.as_table()) else {
+        return Ok(out);
+    };
+    for (eco, list) in sources {
+        for item in list.as_array().into_iter().flatten() {
+            let field = |k: &str| item.get(k).and_then(|v| v.as_str());
+            let (Some(name), Some(url), Some(rev)) = (field("name"), field("git"), field("rev"))
+            else {
+                continue;
+            };
+            if !is_full_commit_id(rev) || url.is_empty() || url.contains(['?', '#']) {
+                continue;
+            }
+            out.insert(ApprovedGitSource {
+                qualified: format!("{eco}:{name}"),
+                url: url.to_string(),
+                rev: rev.to_string(),
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// What [`approve_git_sources`] did for one package.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct GitSourceApproval {
+    /// `(url, rev)` pairs now recorded.
+    pub recorded: Vec<(String, String)>,
+    /// Git sources of this package that cannot be approved because they do
+    /// not name one full commit, described for the user.
+    pub unpinned: Vec<String>,
+}
+
+/// Record, for `eco:name`, every git source the manifests currently declare
+/// that is pinned to one full commit. Called only by an explicit
+/// `sscsb deps approve`, never by `baseline`: a git source is a deliberate,
+/// per-commit human decision, not something to bless in bulk.
+///
+/// Only cargo is supported, because only cargo's parser records the rev
+/// (see [`cargo_git_source`]). Git sources that follow a branch or tag, or a
+/// short hash, are reported in `unpinned` and stay blocked.
+pub fn approve_git_sources(ctx: &Ctx, qualified: &str) -> Result<GitSourceApproval> {
+    let mut result = GitSourceApproval::default();
+    let Some((label, name)) = qualified.split_once(':') else {
+        return Ok(result);
+    };
+    if Ecosystem::from_label(label) != Some(Ecosystem::Cargo) {
+        return Ok(result);
+    }
+    for (eco, spec) in current_dep_specs(ctx)? {
+        if eco != Ecosystem::Cargo || spec.name != name {
+            continue;
+        }
+        let DepSource::Git(desc) = &spec.source else {
+            continue;
+        };
+        match spec.source.pinned_git_commit() {
+            Some((url, rev)) => {
+                let pair = (url.to_string(), rev.to_string());
+                if !result.recorded.contains(&pair) {
+                    result.recorded.push(pair);
+                }
+            }
+            None => result.unpinned.push(desc.clone()),
+        }
+    }
+    if result.recorded.is_empty() {
+        return Ok(result);
+    }
+    let text = read_packages_policy(ctx)?.unwrap_or_else(|| PACKAGES_TEMPLATE.to_string());
+    let mut doc: toml_edit::DocumentMut = text.parse()?;
+    let sources = doc
+        .entry("approved_sources")
+        .or_insert(toml_edit::Item::Table(toml_edit::Table::new()))
+        .as_table_mut()
+        .context("`approved_sources` is not a table")?;
+    if !sources.contains_key(label) {
+        sources.insert(label, toml_edit::value(toml_edit::Array::new()));
+    }
+    let arr = sources
+        .get_mut(label)
+        .and_then(|v| v.as_array_mut())
+        .context("`approved_sources` ecosystem entry is not an array")?;
+    for (url, rev) in &result.recorded {
+        let present = arr.iter().any(|v| {
+            v.as_inline_table().is_some_and(|t| {
+                t.get("name").and_then(|x| x.as_str()) == Some(name)
+                    && t.get("git").and_then(|x| x.as_str()) == Some(url)
+                    && t.get("rev").and_then(|x| x.as_str()) == Some(rev)
+            })
+        });
+        if !present {
+            let mut entry = toml_edit::InlineTable::new();
+            entry.insert("name", name.into());
+            entry.insert("git", url.as_str().into());
+            entry.insert("rev", rev.as_str().into());
+            arr.push(entry);
+        }
+    }
+    crate::repo_file::write(
+        &ctx.root,
+        Path::new(PACKAGES_POLICY),
+        doc.to_string().as_bytes(),
+    )
+    .with_context(|| format!("writing {PACKAGES_POLICY}"))?;
+    Ok(result)
+}
+
 /// Reasons a package should not be blindly approved. Empty ⇒ safe to approve.
 ///
 /// Which of the two package-trust checks are switched on.
@@ -1214,12 +1391,37 @@ impl NewDep {
                  (`sscsb deps check`) then approve it (`sscsb deps approve {}`)",
                 self.qualified, self.qualified
             ),
-            NewDepReason::NonRegistrySource(desc) => format!(
-                "dependency `{}` uses a non-registry source ({desc}) — the registry \
-                 never vetted this code, so it needs explicit review even though the \
-                 name may already be approved; confirm intent, then `sscsb deps approve {}`",
-                self.qualified, self.qualified
-            ),
+            NewDepReason::NonRegistrySource(desc) => {
+                let pinned = self
+                    .source
+                    .as_ref()
+                    .is_some_and(|s| s.pinned_git_commit().is_some())
+                    && self.qualified.starts_with("cargo:");
+                let how = if pinned {
+                    format!(
+                        "review the code at that commit, then `sscsb deps approve {}` \
+                         records an approval bound to this URL and commit",
+                        self.qualified
+                    )
+                } else if matches!(self.source, Some(DepSource::Git(_)))
+                    && self.qualified.starts_with("cargo:")
+                {
+                    "pin it to one full commit (`rev = \"<40-hex id>\"`), review that \
+                     commit, then `sscsb deps approve` it; a branch, tag or short hash \
+                     cannot be approved"
+                        .to_string()
+                } else {
+                    "approval cannot clear this kind of source; only a cargo git \
+                     dependency pinned to a full commit can be approved"
+                        .to_string()
+                };
+                format!(
+                    "dependency `{}` uses a non-registry source ({desc}) — the registry \
+                     never vetted this code, so it needs explicit review even though the \
+                     name may already be approved; {how}",
+                    self.qualified
+                )
+            }
             NewDepReason::UnparseableManifest(detail) => format!(
                 "staged manifest `{}` could not be parsed ({detail}) — its dependencies \
                  are UNKNOWN, not none, so this gate cannot clear the commit. Note a \
@@ -1296,6 +1498,7 @@ pub fn new_unapproved_deps(ctx: &Ctx) -> Result<Vec<NewDep>> {
         &ctx.root,
     )?;
     let approved = load_approved(ctx)?;
+    let approved_git = load_approved_git_sources(ctx)?;
     let mut out = Vec::new();
     for file in staged
         .split('\0')
@@ -1341,6 +1544,22 @@ pub fn new_unapproved_deps(ctx: &Ctx) -> Result<Vec<NewDep>> {
                 if let DepSource::Path(p) = &spec.source {
                     if path_resolves_within_repo(&ctx.root, file, p) {
                         continue;
+                    }
+                }
+                // A cargo git dependency pinned to one full commit clears only
+                // with a human approval of that exact URL and commit (plus the
+                // name). Moving the rev, the URL, or to a branch or tag is a
+                // new source and blocks again.
+                if eco == Ecosystem::Cargo && approved.contains(&qualified) {
+                    if let Some((url, rev)) = spec.source.pinned_git_commit() {
+                        let this = ApprovedGitSource {
+                            qualified: qualified.clone(),
+                            url: url.to_string(),
+                            rev: rev.to_string(),
+                        };
+                        if approved_git.contains(&this) {
+                            continue;
+                        }
                     }
                 }
                 // Any other non-registry source needs review, regardless of baseline.
@@ -3681,5 +3900,195 @@ mod tests {
                 && matches!(d.reason, NewDepReason::NonRegistrySource(_))),
             "a path that only LOOKS in-tree must not be exempted: {flagged:?}"
         );
+    }
+
+    // ───── ISC-162: a git dependency clears only by URL + full-commit approval ─────
+
+    const SHA_A: &str = "e3d4646fecabbf0f40554cc13dc5ba7749964a4d";
+    const SHA_B: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    fn git_dep_manifest(spec: &str) -> String {
+        format!("[package]\nname = \"root\"\n[dependencies]\nrune = {{ git = {spec} }}\n")
+    }
+
+    /// Commits a manifest with no dependencies, then stages one declaring
+    /// `rune` with the given inline-table body (`"url", rev = "…"`).
+    fn staged_git_dep(spec: &str) -> (tempfile::TempDir, Ctx) {
+        let (d, ctx) = repo_ctx();
+        write_file(&ctx, "Cargo.toml", "[package]\nname = \"root\"\n");
+        stage(&ctx, "Cargo.toml");
+        exec::git_raw(&["commit", "-m", "base", "--no-verify"], &ctx.root).unwrap();
+        write_file(&ctx, "Cargo.toml", &git_dep_manifest(spec));
+        stage(&ctx, "Cargo.toml");
+        (d, ctx)
+    }
+
+    fn rune_blocked(ctx: &Ctx) -> bool {
+        new_unapproved_deps(ctx)
+            .unwrap()
+            .iter()
+            .any(|d| d.qualified == "cargo:rune")
+    }
+
+    #[test]
+    fn cargo_git_sources_keep_the_reference_they_select() {
+        let specs = cargo_specs(&format!(
+            "[dependencies]\n\
+             byrev = {{ git = \"https://h/r\", rev = \"{SHA_A}\" }}\n\
+             bytag = {{ git = \"https://h/r\", tag = \"v1\" }}\n\
+             bybranch = {{ git = \"https://h/r\", branch = \"main\" }}\n\
+             bare = {{ git = \"https://h/r\" }}\n"
+        ));
+        assert_eq!(
+            *source_of(&specs, "byrev"),
+            DepSource::Git(format!("https://h/r?rev={SHA_A}"))
+        );
+        assert_eq!(
+            *source_of(&specs, "bytag"),
+            DepSource::Git("https://h/r?tag=v1".into())
+        );
+        assert_eq!(
+            *source_of(&specs, "bybranch"),
+            DepSource::Git("https://h/r?branch=main".into())
+        );
+        assert_eq!(
+            *source_of(&specs, "bare"),
+            DepSource::Git("https://h/r".into())
+        );
+    }
+
+    #[test]
+    fn only_a_full_commit_id_on_a_plain_url_counts_as_pinned() {
+        let pinned = |s: &str| DepSource::Git(s.into()).pinned_git_commit().is_some();
+        assert!(pinned(&format!("https://h/r?rev={SHA_A}")));
+        assert!(pinned(&format!("https://h/r?rev={}", "a".repeat(64))));
+        assert!(!pinned("https://h/r?rev=e3d4646"), "short hash");
+        assert!(!pinned("https://h/r?tag=v1"));
+        assert!(!pinned("https://h/r?branch=main"));
+        assert!(!pinned("https://h/r"));
+        assert!(
+            !pinned(&format!("https://h/r?x=1?rev={SHA_A}")),
+            "query in url"
+        );
+        assert!(
+            !pinned(&format!("https://h/r#frag?rev={SHA_A}")),
+            "fragment in url"
+        );
+        assert!(!pinned(&format!("?rev={SHA_A}")), "empty url");
+        assert!(
+            !pinned(&format!("https://h/r?rev={}", "g".repeat(40))),
+            "not hex"
+        );
+        assert!(DepSource::Path(format!("x?rev={SHA_A}"))
+            .pinned_git_commit()
+            .is_none());
+    }
+
+    /// The defect: `deps approve` was the documented way through, and nothing
+    /// it recorded was ever read for a git source, so an approved, pinned git
+    /// dependency blocked every commit forever.
+    #[test]
+    fn an_approved_git_dependency_at_the_approved_commit_passes_the_gate() {
+        let (_d, ctx) = staged_git_dep(&format!("\"https://h/rune\", rev = \"{SHA_A}\""));
+        assert!(rune_blocked(&ctx), "unapproved git dependency must block");
+
+        approve_package(&ctx, "cargo:rune").unwrap();
+        assert!(
+            rune_blocked(&ctx),
+            "a NAME approval alone must not clear a git source"
+        );
+
+        let got = approve_git_sources(&ctx, "cargo:rune").unwrap();
+        assert_eq!(
+            got.recorded,
+            vec![("https://h/rune".to_string(), SHA_A.to_string())]
+        );
+        assert!(got.unpinned.is_empty());
+        assert!(!rune_blocked(&ctx), "approved URL + commit must clear");
+
+        // Idempotent: approving again records nothing new.
+        approve_git_sources(&ctx, "cargo:rune").unwrap();
+        assert_eq!(load_approved_git_sources(&ctx).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn moving_an_approved_git_dependency_blocks_it_again() {
+        let (_d, ctx) = staged_git_dep(&format!("\"https://h/rune\", rev = \"{SHA_A}\""));
+        approve_package(&ctx, "cargo:rune").unwrap();
+        approve_git_sources(&ctx, "cargo:rune").unwrap();
+        assert!(!rune_blocked(&ctx));
+
+        for moved in [
+            format!("\"https://h/rune\", rev = \"{SHA_B}\""),
+            format!("\"https://evil/rune\", rev = \"{SHA_A}\""),
+            "\"https://h/rune\", branch = \"main\"".to_string(),
+            "\"https://h/rune\", tag = \"v1\"".to_string(),
+            "\"https://h/rune\", rev = \"e3d4646\"".to_string(),
+            "\"https://h/rune\"".to_string(),
+        ] {
+            write_file(&ctx, "Cargo.toml", &git_dep_manifest(&moved));
+            stage(&ctx, "Cargo.toml");
+            assert!(rune_blocked(&ctx), "must block after moving to {moved}");
+        }
+    }
+
+    #[test]
+    fn a_git_dependency_that_does_not_name_one_commit_cannot_be_approved() {
+        for spec in [
+            "\"https://h/rune\", branch = \"main\"".to_string(),
+            "\"https://h/rune\", tag = \"v1\"".to_string(),
+            "\"https://h/rune\", rev = \"e3d4646\"".to_string(),
+            "\"https://h/rune\"".to_string(),
+        ] {
+            let (_d, ctx) = staged_git_dep(&spec);
+            approve_package(&ctx, "cargo:rune").unwrap();
+            let got = approve_git_sources(&ctx, "cargo:rune").unwrap();
+            assert!(got.recorded.is_empty(), "{spec}: {got:?}");
+            assert_eq!(got.unpinned.len(), 1, "{spec}: {got:?}");
+            assert!(rune_blocked(&ctx), "{spec} must stay blocked");
+            let why = new_unapproved_deps(&ctx).unwrap()[0].explain();
+            assert!(why.contains("pin it to one full commit"), "{why}");
+        }
+    }
+
+    #[test]
+    fn a_hand_written_source_approval_that_is_not_a_full_commit_approves_nothing() {
+        let (_d, ctx) = staged_git_dep(&format!("\"https://h/rune\", rev = \"{SHA_A}\""));
+        approve_package(&ctx, "cargo:rune").unwrap();
+        let policy = std::fs::read_to_string(ctx.root.join(PACKAGES_POLICY)).unwrap();
+        let short = &SHA_A[..7];
+        write_file(
+            &ctx,
+            PACKAGES_POLICY,
+            &format!(
+                "{policy}\n[approved_sources]\ncargo = [\n  \
+                 {{ name = \"rune\", git = \"https://h/rune\", rev = \"{short}\" }},\n  \
+                 {{ name = \"rune\", git = \"https://h/rune\" }},\n  \"rune\",\n]\n"
+            ),
+        );
+        assert!(load_approved_git_sources(&ctx).unwrap().is_empty());
+        assert!(rune_blocked(&ctx));
+    }
+
+    #[test]
+    fn git_source_approval_is_cargo_only() {
+        let (_d, ctx) = repo_ctx();
+        write_file(&ctx, "package.json", r#"{"name":"root"}"#);
+        stage(&ctx, "package.json");
+        exec::git_raw(&["commit", "-m", "base", "--no-verify"], &ctx.root).unwrap();
+        write_file(
+            &ctx,
+            "package.json",
+            &format!(
+                r#"{{"name":"root","dependencies":{{"lib":"git+https://h/lib?rev={SHA_A}"}}}}"#
+            ),
+        );
+        stage(&ctx, "package.json");
+        approve_package(&ctx, "npm:lib").unwrap();
+        let got = approve_git_sources(&ctx, "npm:lib").unwrap();
+        assert_eq!(got, GitSourceApproval::default());
+        let flagged = new_unapproved_deps(&ctx).unwrap();
+        assert!(flagged.iter().any(|d| d.qualified == "npm:lib"));
+        assert!(flagged[0].explain().contains("approval cannot clear"));
     }
 }
