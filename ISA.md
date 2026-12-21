@@ -571,6 +571,13 @@ Note: ∀-invariants over templates (ISC-110/111/92) are implemented as Rust uni
 
 - D-17 (2026-07-18): **Increment 2 — GitHub artifact attestations.** Owner asked whether sscsb implements GitHub-native Artifact Attestations; audit answer was NO (only Cosign keyless + slsa-github-generator + verify gates), and ISA ISC-63 falsely claimed otherwise. Owner directed: add it as an ADDITIONAL control, supplanting nothing. Design: new `github-attestations` control (phase 3, default on — consistent with `scorecard`, which shares the public-repo assumption), standalone `release-attest.yml` template mirroring the release-sign/release-slsa house style (release-published trigger, Harden-Runner-first, SHA-pinned, CUSTOMIZE build stub, explicit empty-dist failure), attest via `actions/attest-build-provenance@<v4.1.1 SHA>`, in-pipeline `gh attestation verify` with `--repo` + `--signer-workflow` identity pinning. Deliberately NOT claiming SLSA L3 in the compliance map: the default-workflow path is L1/L2 material per GitHub's own docs; L3 remains the generator's claim. Why keep all three provenance mechanisms: different trust stores (GitHub attestation API vs release-asset Sigstore bundles vs slsa-generator assets), different verifiers (`gh` CLI zero-install vs cosign vs slsa-verifier), and consumers differ in which they can run. ISC-63's stale checkbox corrected in place rather than silently — the record must show the claim was wrong for six days. Adversarial review (4-lens Workflow, 12 agents, 8 confirmed / 0 refuted) drove five fixes before ship: `attestations: read` added to the verify job (GHEC private repos would otherwise 403 — the GITHUB_TOKEN is a fine-grained token and the attestations API requires the scope; public repos merely tolerate its absence), `release-attest.yml` added to integration.rs's exhaustive init-file list (mutation-tested: its omission made a default_enabled flip invisible to the entire suite), `src/compliance-map.json` deleted as dead code (embedded map is `templates/compliance/map.json` per `src/compliance.rs`; the duplicate was referenced by nothing and had already drifted — missing agent-signing — proving it a trap), and the walkthrough's status/verify blocks + closing tree re-captured from the real binary (they had also silently drifted at D-16: missing agent-signing rows). Class note: D-16 systematically updated code but not docs — counts, walkthrough transcripts, and the dead map all date to that increment.
 
+- D-18 (2026-12-20): **Pushed before the serde_json bump; ISC-162 closed.**
+  3490caa and 84249c5 were pushed to PR 95 ahead of the serde_json 1.0.157
+  lockfile bump (RUSTSEC-2026-0649, -0650, -0659), which is blocked locally
+  because Socket Firewall could not reach crates.io. On head 84249c5 the
+  "sscsb socket-firewall-ci gate" check passed (run 50702719070), so ISC-162
+  is ticked. OSV-Scanner still fails on serde_json 1.0.150 until the bump lands.
+
 ## Verification
 
 Evidence is raw tool output captured this session. Transcripts:
@@ -813,3 +820,10 @@ settings, by design).
   placeholder (downstream builds are language-specific). FOLLOW-UP (TF-IMMUT-GUARD):
   `sscsb` could warn when release-immutability is enabled alongside a superseded
   modular control, enforcing the mutual exclusivity in-tool.
+- [x] ISC-162: This repo sets `[controls.socket-firewall-ci] enabled = true`
+  explicitly in `.sscsb/config.toml` (commit 3490caa). The PR gate
+  (`sscsb-sfw-gate.yml`) runs the released sscsb v0.5.0, where
+  socket-firewall-ci is off by default, so without the explicit setting the gate
+  reported the control disabled and failed PR 95. Setting it lets v0.5.0
+  verify the control. Probe: PR 95's "sscsb socket-firewall-ci gate" check
+  passes on the pushed head. Open until that check is green.

@@ -14,9 +14,27 @@ versions.
   private cache and exact official release SHA-256 hashes. Added
   `sscsb tools sync`, three opt-out channels, and a separate SSCSB command
   and CI report for reviewing pin bumps. See [tool bootstrapping](docs/tool-bootstrap.md).
+- `sscsb init` writes `.github/workflows/sscsb-sfw-gate.yml`, a pull-request
+  gate that installs the bootstrapping sscsb release (sha256 and Sigstore
+  verified) and fails on a `socket-firewall-ci` FAIL or DEGRADED verdict.
+- `sscsb harden socket-firewall-ci` (dry-run unless `--apply`): a branch ruleset
+  making the gate a required check pinned to the GitHub Actions app with no
+  bypass; on private/internal repos a push ruleset that limits
+  `.github/workflows/**` and `.github/actions/**` to admins; on public repos
+  fork PR approval for all outside contributors and, with `--require-reviews`,
+  code-owner review. It prints the organization required-workflow rule and
+  never applies it. It refuses until the gate is committed.
 
 ### Changed
 
+- **`socket-firewall-ci` is on by default.** A repository whose committed
+  workflows install nothing now gets INFO (not countable) instead of DEGRADED
+  `no-inventory`; DEGRADED is kept for workflows that could not be read. A job
+  outside the gate that reports under the gate's check name now FAILs. The
+  directory `methodology_version` is now 3.
+- Generated templates (agent-signing-verify, sign-models, publish-crates,
+  publish-npm, publish-pypi) and sscsb's own CI now install through Socket
+  Firewall Free, so they pass `socket-firewall-ci`.
 - Pre-commit requires configured secret scanners to finish, unless explicitly
   opting into fail-open or disabling a scanner. An installed hook with missing
   policy fails closed and explains how to restore the config.

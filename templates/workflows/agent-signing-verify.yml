@@ -39,11 +39,17 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Install Socket Firewall Free
+        uses: SocketDev/action@9ba0dc64cc8718a5e775c1cbcad779f4788bf6a6 # v1.4.0
+        with:
+          mode: firewall-free
       - name: Install sscsb
         # Pin to a published version in your own copy, e.g.
-        #   cargo install --locked --version X.Y.Z sscsb
+        #   sfw cargo install --locked --version X.Y.Z sscsb
         # cargo is preinstalled on ubuntu-latest; --locked keeps Cargo.lock exact.
-        run: cargo install --locked sscsb
+        # `sfw` routes the crates.io fetch through Socket Firewall
+        # (control socket-firewall-ci).
+        run: sfw cargo install --locked sscsb
       - name: Verify no unauthorized signer-policy changes
         env:
           # push: github.event.before is the pre-push tip. pull_request: use the
