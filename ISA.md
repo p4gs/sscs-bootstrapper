@@ -530,7 +530,7 @@ Owner's literal: "Execute increment 3" — the SBOM-attestation follow-up flagge
 | 92,110,111 | bash | exhaustive templates/controls invariants | all iterated | cargo test --locked --lib | derived: pin-everything |
 | 96-108 | manual | documentation and adversarial review | matches ISC-96..108 | inspect README.md, AGENTS.md, docs/phase-*.md and recorded review findings | literal |
 | 109-116 | bash | anti-criteria sweeps | clean | rg/trufflehog/gitleaks | derived: no-fakery |
-| 162 | bash | git-source approval gate: block, approve, pass, and every kind of move | all pass | cargo test --locked --lib deps::tests | literal |
+| ISC-162 | bash | git-source approval gate: block, approve, pass, and every kind of move | all pass | cargo test --locked --lib deps::tests | literal |
 | 117-122 | manual | inspect phase gate evidence and commit history | matches ISC-117..122 | inspect the criteria above and git log --format=fuller | literal |
 
 Note: ∀-invariants over templates (ISC-110/111/92) are implemented as Rust unit tests iterating the embedded template set — the Rust-native equivalent of `bun-property` universal claims (finite enumerable domain, so exhaustive iteration beats sampling).
