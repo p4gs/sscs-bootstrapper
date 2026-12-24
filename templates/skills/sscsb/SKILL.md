@@ -164,13 +164,13 @@ Read the reason line. It always says which of the four it is.
 
 ## The controls
 
-**54 controls across six phases.** 38 are on by default, 16 are off — and off
+**54 controls across six phases.** 39 are on by default, 15 are off — and off
 means the code does not run, not that it runs and is ignored.
 
 | Phase | Name | Controls | On by default |
 |-------|------|---------:|--------------:|
 | 1 | Commit integrity | 13 | 10 |
-| 2 | Dependencies | 10 | 6 |
+| 2 | Dependencies | 10 | 7 |
 | 3 | Provenance | 10 | 7 |
 | 4 | Code analysis | 7 | 4 |
 | 5 | Continuous posture | 8 | 5 |
@@ -185,11 +185,12 @@ more than one, and `sscsb status` is the authority on your repo:
   people; `witness` overlaps the SLSA generator.
 - **It is a decision, not an installation.** `agent-signing` is a policy choice
   about whether an agent key may exist at all — and turning it on still buys an
-  agent nothing on a protected branch. `socket-firewall` and
-  `socket-firewall-ci` put a filtering proxy in front of every package install —
-  Socket Firewall Free needs neither an account nor a key, but routing every
-  build's installs through a proxy is a change to how the team fetches, not a
-  binary you drop in. `model-signing` applies only to a repo that ships models,
+  agent nothing on a protected branch. `socket-firewall` puts a filtering proxy
+  in front of every package install on a developer's machine — Socket Firewall
+  Free needs neither an account nor a key, but routing every local install
+  through a proxy is a change to how each person fetches, not a binary you drop
+  in. (Its CI counterpart, socket-firewall-ci, is on: it reads committed
+  workflows only.) `model-signing` applies only to a repo that ships models,
   `fuzzing` needs a harness someone has to write, and `gittuf`, `ai-receipts`,
   `bumblebee`, `release-immutability` and `wait-for-secrets` each change how the
   team works, not just what is installed.

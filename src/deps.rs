@@ -3902,7 +3902,7 @@ mod tests {
         );
     }
 
-    // ───── ISC-162: a git dependency clears only by URL + full-commit approval ─────
+    // ───── ISC-163: a git dependency clears only by URL + full-commit approval ─────
 
     const SHA_A: &str = "e3d4646fecabbf0f40554cc13dc5ba7749964a4d";
     const SHA_B: &str = "0123456789abcdef0123456789abcdef01234567";

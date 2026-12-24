@@ -1,0 +1,90 @@
+# sscsb: Socket Firewall gate — fails a pull request whose committed workflows
+# install npm/yarn/pnpm/pip/uv/cargo packages outside `sfw`.
+#
+# This job's name is the required status check that
+# `sscsb harden socket-firewall-ci --apply` puts on the default branch. Keep the
+# job name exactly as it is: the ruleset matches the check by that name, and
+# `sscsb verify socket-firewall-ci` fails any OTHER job that uses it.
+#
+# `pull_request`, not `pull_request_target`: the gate reads the PR's own
+# merge commit and never runs with a write token or secrets. A PR can edit
+# this file too — `sscsb harden socket-firewall-ci` covers that with a push
+# ruleset on private repositories and code-owner review elsewhere.
+name: sscsb socket-firewall-ci gate
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    name: sscsb socket-firewall-ci gate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@bf7454d06d71f1098171f2acdf0cd4708d7b5920 # v2.20.0
+        with:
+          egress-policy: audit
+      - name: Checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - name: Install cosign
+        uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+      # The release tarball is Sigstore-verified against sscsb's own release
+      # workflow at exactly this tag before it runs. Fail closed: no fallback.
+      - name: Install sscsb v0.5.0
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: "v0.5.0"
+        run: |
+          set -euo pipefail
+          SRC_REPO="p4gs/sscs-bootstrapper"
+          ASSET="sscsb-${TAG}-x86_64-unknown-linux-gnu.tar.gz"
+          DL="${RUNNER_TEMP}/sscsb-download"
+          BIN="${RUNNER_TEMP}/sscsb-bin"
+          mkdir -p "$DL" "$BIN"
+          gh release download "$TAG" --repo "$SRC_REPO" --dir "$DL" \
+            --pattern "$ASSET" --pattern "${ASSET}.sha256" --pattern "${ASSET}.sigstore.json"
+          expected="$(awk '{print $1}' "${DL}/${ASSET}.sha256")"
+          actual="$(sha256sum "${DL}/${ASSET}" | awk '{print $1}')"
+          [ -n "$expected" ] && [ "$expected" = "$actual" ] \
+            || { echo "::error::sha256 mismatch for ${ASSET}"; exit 1; }
+          cosign verify-blob "${DL}/${ASSET}" \
+            --bundle "${DL}/${ASSET}.sigstore.json" \
+            --certificate-identity "https://github.com/${SRC_REPO}/.github/workflows/release.yml@refs/tags/${TAG}" \
+            --certificate-oidc-issuer "https://token.actions.githubusercontent.com"
+          tar -xzf "${DL}/${ASSET}" -C "$BIN" sscsb
+          chmod 0755 "${BIN}/sscsb"
+          echo "$BIN" >> "$GITHUB_PATH"
+      - name: Verify every workflow installs packages through sfw
+        shell: bash
+        run: |
+          set -euo pipefail
+          rc=0
+          sscsb verify socket-firewall-ci --format json > "${RUNNER_TEMP}/sfw.json" || rc=$?
+          # Exit 2 is an operational error (no sscsb config committed, bad
+          # HEAD): nothing was checked, so the gate fails closed.
+          [ "$rc" -le 1 ] || { echo "::error::sscsb verify could not run (exit $rc)"; exit 1; }
+          outcome="$(jq -r '.results[0].outcome' "${RUNNER_TEMP}/sfw.json")"
+          reason="$(jq -r '.results[0].degraded_reason // ""' "${RUNNER_TEMP}/sfw.json")"
+          jq -r '.results[0].messages[]' "${RUNNER_TEMP}/sfw.json"
+          case "$outcome" in
+            pass|info) echo "socket-firewall-ci: $outcome" ;;
+            degraded)
+              # Fail closed: a workflow the verifier could not read (invalid
+              # YAML, a non-POSIX shell) could hide an install outside sfw.
+              echo "::error::socket-firewall-ci degraded ($reason) — some workflow content could not be checked; see the notes above"
+              exit 1 ;;
+            disabled)
+              echo "::error::socket-firewall-ci is disabled in this branch's sscsb config — the gate cannot be switched off from a pull request"
+              exit 1 ;;
+            *)
+              echo "::error::socket-firewall-ci: $outcome — put \`sfw\` in front of the first package install in each job"
+              exit 1 ;;
+          esac

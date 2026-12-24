@@ -18,6 +18,12 @@ description: Install the pinned external tools sscsb orchestrates (checksum-veri
 runs:
   using: composite
   steps:
+    # Puts `sfw` on PATH for this step and every later step of the calling
+    # job — the cargo steps after this action use it too.
+    - name: Install Socket Firewall Free
+      uses: SocketDev/action@9ba0dc64cc8718a5e775c1cbcad779f4788bf6a6 # v1.4.0
+      with:
+        mode: firewall-free
     - name: Install pinned tools (checksum-verified)
       shell: bash
       env:
@@ -95,7 +101,8 @@ runs:
         sudo mv gitleaks trufflehog syft grype trivy oras osv-scanner cosign slsa-verifier opengrep /usr/local/bin/
 
         # Semgrep itself is version-pinned; pip transitives are not hash-locked.
-        python3 -m pip install --quiet "semgrep==${SEMGREP_VERSION}"
+        # `sfw` routes the PyPI fetch through Socket Firewall (socket-firewall-ci).
+        sfw python3 -m pip install --quiet "semgrep==${SEMGREP_VERSION}"
 
         # Fail loudly if anything did not land — a silently absent tool would
         # quietly downgrade the whole suite to its degrade paths.

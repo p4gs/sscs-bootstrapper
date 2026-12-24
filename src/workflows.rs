@@ -22,6 +22,14 @@ pub struct Artifact {
 }
 
 pub const ARTIFACTS: &[Artifact] = &[
+    // The pull-request gate for `socket-firewall-ci`. Its job name is
+    // `socket_firewall::GATE_CHECK`, the context `sscsb harden
+    // socket-firewall-ci` makes a required status check.
+    Artifact {
+        control: "socket-firewall-ci",
+        dest: crate::socket_firewall::GATE_PATH,
+        content: include_str!("../templates/workflows/sscsb-sfw-gate.yml"),
+    },
     Artifact {
         control: "secrets",
         dest: ".github/workflows/secrets-scan.yml",
@@ -252,6 +260,8 @@ pub fn render(content: &str, repo_slug: &str, default_branch: &str) -> String {
 /// Octo STS `subject_pattern` built as `repo:{{owner}}(@{{owner_id}})?/…`
 /// matches GitHub's id-decorated `sub` either way — pinned when the ids are
 /// known, tolerant of any id when they are not.
+///
+/// `{{sscsb_tag}}` = [`SSCSB_TAG`], the running sscsb's own release tag.
 pub fn render_with_ids(
     content: &str,
     repo_slug: &str,
@@ -272,7 +282,13 @@ pub fn render_with_ids(
         .replace("{{repo_escaped}}", &project.replace('.', "\\."))
         .replace("{{owner_id}}", owner_id)
         .replace("{{repo_id}}", repo_id)
+        .replace("{{sscsb_tag}}", SSCSB_TAG)
 }
+
+/// The release tag of the sscsb that rendered a template — `{{sscsb_tag}}`.
+/// A template that installs sscsb in CI pins the release the user bootstrapped
+/// with, never `latest`.
+pub const SSCSB_TAG: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 
 /// Whether a template needs the GitHub ids to render pinned.
 fn wants_ids(content: &str) -> bool {
@@ -3771,7 +3787,9 @@ mod tests {
             {
                 continue;
             }
-            if a.control == "harden-runner" {
+            // Both have their own verifiers: harden-runner reads every
+            // workflow, socket-firewall-ci reads every install.
+            if a.control == "harden-runner" || a.control == "socket-firewall-ci" {
                 continue;
             }
             let result = verify_template_control(&ctx, def.id);

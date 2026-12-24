@@ -37,6 +37,17 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+      - name: Install Socket Firewall
+        uses: SocketDev/action@9ba0dc64cc8718a5e775c1cbcad779f4788bf6a6 # v1.4.0
+        with:
+          mode: firewall-free
+      # The release build's only crates.io fetch goes through Socket Firewall;
+      # `cargo build --locked` below then reads the filtered cache.
+      - name: Fetch crates through Socket Firewall
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: sfw cargo fetch --locked --target "$TARGET"
       - name: Build, archive and smoke-test the native binary
         shell: bash
         env:

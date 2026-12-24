@@ -67,8 +67,14 @@ jobs:
           fi
       # npm's own integrity check runs before the OIDC exchange, so a broken
       # tree fails without ever touching the registry.
+      - name: Install Socket Firewall Free
+        uses: SocketDev/action@9ba0dc64cc8718a5e775c1cbcad779f4788bf6a6 # v1.4.0
+        with:
+          mode: firewall-free
       - name: Install dependencies from the lockfile
-        run: npm ci
+        # `sfw` routes the registry fetch through Socket Firewall
+        # (control socket-firewall-ci).
+        run: sfw npm ci
       - name: Build a tarball and prove it is not empty
         run: |
           set -uo pipefail

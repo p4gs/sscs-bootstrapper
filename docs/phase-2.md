@@ -14,7 +14,7 @@ the question the AI era added — *is this package even real?*
 | `bumblebee` | Known-compromised packages, MCP servers, extensions and agent skills present on the endpoint | Bumblebee | off |
 | `grype` | SBOM-first vulnerability scanning | Grype | off |
 | `socket-firewall` | Malicious-package blocking at install time | Socket | off |
-| `socket-firewall-ci` | Committed workflows route each job's first install through `sfw` | (native) | off |
+| `socket-firewall-ci` | Committed workflows route each job's first install through `sfw` | (native) | on |
 
 ## SBOM
 
@@ -411,9 +411,8 @@ decision about how your builds fetch, not a binary you drop in.
 
 ## Socket Firewall in CI — the half a clone can check
 
-`socket-firewall` describes a machine. `socket-firewall-ci`
-(`sscsb enable socket-firewall-ci`) asks the repository-observable question
-instead: **do this repository's committed workflows put their package-manager
+`socket-firewall` describes a machine. `socket-firewall-ci` (on by default)
+asks the repository-observable question instead: **do this repository's committed workflows put their package-manager
 installs behind Socket Firewall?** The two are additive and independent —
 enabling one does nothing to the other.
 
@@ -478,8 +477,10 @@ whole question.
 |---------|------|
 | `PASS` | every first free-tier acquisition per (job, ecosystem) carries `sfw` |
 | `FAIL` | at least one does not |
+| `FAIL` | a job outside the gate workflow reports under the gate's check name (see below) |
 | `INFO` | an inventory exists, but no free-tier acquisition is in it |
-| `DEGRADED` `no-inventory` | workflows parsed, no acquisition of any tier found — nothing was verified, which is not a pass |
+| `INFO` | every committed workflow was read and none installs a package — nothing to require |
+| `DEGRADED` `no-inventory` | no acquisition found, but some committed workflow content could not be read (invalid YAML, a non-POSIX `run:` body, an unresolvable local action) |
 | `DEGRADED` `scan-error` | HEAD could not be read, so no committed content is available |
 
 A workflow reachable only by hand (`workflow_dispatch`, `workflow_call` with no
@@ -504,6 +505,49 @@ counted as clean.
    workflow ran, that `sfw` resolved on PATH when it did, or that the proxy
    blocked anything.
 
-Its own repository is the worked example: `sscsb` itself **fails** this control
-today, with six findings across `ci.yml` and `release.yml`, and it ships off so
-that gap is visible rather than silently absorbed.
+`INFO` is not countable in the directory's score, so turning this control on by
+default costs a repository with no package installs in CI nothing; only a
+repository whose CI installs npm/yarn/pnpm/pip/uv/cargo packages outside `sfw`
+can lose points. That change is why the directory methodology moved to version 3.
+
+`sscsb`'s own workflows are the worked example: each job installs Socket
+Firewall Free with `SocketDev/action` and runs `sfw cargo fetch --locked` before
+its first build, so every later cargo step reads the filtered cache.
+
+### Making it binding
+
+The verdict describes what is committed today. Three pieces stop a pull
+request from changing it:
+
+1. **The gate workflow.** `sscsb init` writes
+   `.github/workflows/sscsb-sfw-gate.yml`. On every pull request it installs the
+   sscsb release you bootstrapped with (sha256 and Sigstore-verified against
+   sscsb's own release workflow), runs `sscsb verify socket-firewall-ci` on the
+   pull request's merge commit, and fails on `FAIL`, `DEGRADED`, or a branch
+   config that disables the control. It uses `pull_request`, never
+   `pull_request_target`, so it holds no write token and no secrets. Its job
+   name, `sscsb socket-firewall-ci gate`, is the check name; the verifier fails
+   any other job that uses that name, because a required check matches by name.
+2. **`sscsb harden socket-firewall-ci`** (dry-run unless `--apply`) writes the
+   GitHub settings, after refusing if the gate is not yet committed:
+   - a branch ruleset that makes the gate a required status check on the
+     default branch and every configured protected branch, pinned to the GitHub
+     Actions app so no other app or token can post a passing status, up to date
+     with the base, no bypass actors — which also stops direct pushes;
+   - on private and internal repositories (GitHub Team or higher), a push
+     ruleset that lets only repository admins push changes under
+     `.github/workflows/**` and `.github/actions/**`, on any branch and fork, so
+     a pull request cannot edit the gate itself;
+   - on public repositories, fork pull-request approval for every outside
+     contributor, so a fork's workflow changes do not run until a maintainer
+     approves them. Add `--require-reviews` and a CODEOWNERS entry for
+     `.github/` to require a code-owner approval as well; that is the public
+     repository's substitute for the push ruleset.
+3. **An organization required workflow**, for repositories in an organization.
+   The `workflows` rule of an organization ruleset runs the gate from the
+   default branch, where a pull request cannot edit it. It is organization
+   admin scope, so `harden` prints the exact rule to add and never applies it.
+
+What no setting covers: repository admins can still edit or delete the
+rulesets, and an install the verifier cannot see (the misses below) is not
+judged.

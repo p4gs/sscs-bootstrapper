@@ -92,6 +92,12 @@ enabled = true
 [controls.socket-firewall]
 enabled = true
 
+# Committed workflows route each job's first install through sfw. On by default
+# from the next release; set explicitly so the PR gate, which runs the released
+# sscsb (where it was off by default), checks it rather than reporting disabled.
+[controls.socket-firewall-ci]
+enabled = true
+
 # ── Phase 3 — Provenance, signing & credential federation ──
 
 # Sigstore keyless signing: Cosign keyless signing + SBOM/provenance attestations bound to digests

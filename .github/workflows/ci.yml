@@ -48,6 +48,14 @@ jobs:
           persist-credentials: false
       - name: rustfmt check
         run: cargo fmt --check
+      - name: Install Socket Firewall Free
+        uses: SocketDev/action@9ba0dc64cc8718a5e775c1cbcad779f4788bf6a6 # v1.4.0
+        with:
+          mode: firewall-free
+      # First crates.io fetch of the job goes through Socket Firewall
+      # (socket-firewall-ci); every later cargo step reads the filtered cache.
+      - name: Fetch crates through Socket Firewall
+        run: sfw cargo fetch --locked
       - name: clippy (deny warnings)
         run: cargo clippy --all-targets -- -D warnings
 
@@ -64,6 +72,10 @@ jobs:
           persist-credentials: false
       - name: Install the tools sscsb orchestrates
         uses: ./.github/actions/setup-sscsb-tools
+      # First crates.io fetch of the job goes through Socket Firewall
+      # (socket-firewall-ci); every later cargo step reads the filtered cache.
+      - name: Fetch crates through Socket Firewall
+        run: sfw cargo fetch --locked
       - name: Build (release)
         run: cargo build --release --locked
       - name: Test (unit + integration incl. the block demos)
@@ -82,6 +94,10 @@ jobs:
           persist-credentials: false
       - name: Install the tools sscsb orchestrates
         uses: ./.github/actions/setup-sscsb-tools
+      # First crates.io fetch of the job goes through Socket Firewall
+      # (socket-firewall-ci); every later cargo step reads the filtered cache.
+      - name: Fetch crates through Socket Firewall
+        run: sfw cargo fetch --locked
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@43aecc8d72668fbcfe75c31400bc4f890f1c5853 # v2.83.2
         with:

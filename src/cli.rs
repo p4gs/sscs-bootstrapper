@@ -62,8 +62,9 @@ enum Command {
         #[arg(long, default_value = "text")]
         format: String,
     },
-    /// Remediate remote GitHub settings toward OpenSSF-Scorecard alignment
-    /// (branch protection today). DRY-RUN unless --apply.
+    /// Remediate remote GitHub settings: branch protection (OpenSSF-Scorecard
+    /// alignment), or socket-firewall-ci (the rulesets that make its pull
+    /// request gate binding). DRY-RUN unless --apply.
     Harden {
         /// Control to remediate (default: branch-protection)
         control: Option<String>,
@@ -1054,10 +1055,13 @@ fn cmd_harden(
         "branch-protection" => {
             crate::harden::harden_branch_protection(&ctx, cfg, apply, require_reviews)
         }
+        "socket-firewall-ci" => {
+            crate::harden_sfw::harden_socket_firewall_ci(&ctx, cfg, apply, require_reviews)
+        }
         other => {
             eprintln!(
                 "sscsb error: `harden` does not support control `{other}` yet \
-                 (supported: branch-protection)"
+                 (supported: branch-protection, socket-firewall-ci)"
             );
             return fail(2);
         }
